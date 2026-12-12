@@ -9,9 +9,11 @@ What it does, in order:
      four edges of the panel light up.
   3. Measures how long one full frame takes to send. The blink needs ~25 FPS,
      so this should be about 25-35 ms with I2C at 400 kHz.
-  4. Draws the Desk Buddy rest eyes (sizes from eye-design-spec.md) and blinks
+  4. Draws the Desk Buddy rest eyes in the blue area (rows 16-63) and blinks
      them every 3-6 seconds with the 180 ms keyframes from the spec.
-     1 in 5 blinks is a double blink. Ctrl+C stops it and clears the screen.
+     1 in 5 blinks is a double blink. The yellow band on top (rows 0-15)
+     shows a clock and a placeholder battery icon.
+     Ctrl+C stops it and clears the screen.
 
 Wiring (Pi 5 header):
   OLED VCC -> pin 1 (3.3 V)     NOT pin 2 or 4 (those are 5 V)
@@ -42,21 +44,34 @@ I2C_PORT = 1          # the Pi's main I2C bus = /dev/i2c-1 (GPIO 2 and 3)
 I2C_ADDRESS = 0x3C    # what i2cdetect showed (some modules use 0x3D)
 
 # ------------------------------------------------------------------
-# Desk Buddy eye geometry, 128x64 prototype (eye-design-spec.md)
+# Two-tone screen layout (yellow/blue module)
+#   rows 0-15  = yellow band -> status bar (clock, icons)
+#   rows 16-63 = blue area   -> eyes
+# There's a thin dark gap between the two, so the eyes stay fully inside
+# the blue area. Otherwise their tops would turn yellow and look cut off.
 # ------------------------------------------------------------------
-EYE_W, EYE_H, EYE_R = 28, 35, 11   # rest eye: width, height, corner radius
-LEFT_EYE_X, RIGHT_EYE_X = 42, 86   # eye centers, 44 px apart around x = 64
-EYE_Y = 32                         # vertical center of the screen
+STATUS_BOTTOM = 15   # last yellow row
+BLUE_TOP = 16        # first blue row
+
+# ------------------------------------------------------------------
+# Desk Buddy eye geometry, sized for the 128x48 blue area.
+# Same shape as eye-design-spec.md (70x88, r 28, 110 apart in design
+# units), scaled by 40/88 = 0.4545 instead of 0.4, so the eyes are ~15%
+# bigger than the first version.
+# ------------------------------------------------------------------
+EYE_W, EYE_H, EYE_R = 32, 40, 13   # rest eye: width, height, corner radius
+LEFT_EYE_X, RIGHT_EYE_X = 39, 89   # eye centers, 50 px apart around x = 64
+EYE_Y = 40                         # center of the blue area (16 + 48/2)
 
 # Blink = squash the eye vertically. Each keyframe is
 # (milliseconds since the blink started, eye height in pixels at that moment).
 BLINK = [
-    (0, 35),     # 1 open (rest height)
-    (50, 17),    # 2 closing, about half height
+    (0, 40),     # 1 open (rest height)
+    (50, 20),    # 2 closing, about half height
     (90, 2),     # 3 closed, a 2 px line
-    (130, 17),   # 4 opening, about half height
-    (180, 38),   # 5 settle: a bit taller than rest (overshoot)
-    (240, 35),   #   ...then back to rest
+    (130, 20),   # 4 opening, about half height
+    (180, 43),   # 5 settle: a bit taller than rest (overshoot), still below row 16
+    (240, 40),   #   ...then back to rest
 ]
 
 
@@ -87,6 +102,10 @@ def load_font(size):
         return ImageFont.load_default()
 
 
+# Loaded once at startup, not every frame (opening a font file is slow).
+STATUS_FONT = load_font(11)
+
+
 def draw_eye(draw, cx, cy, w, h):
     """Draw one filled rounded-rectangle eye centered on (cx, cy).
 
@@ -105,8 +124,25 @@ def draw_eye(draw, cx, cy, w, h):
     draw.rounded_rectangle((x0, y0, x0 + w - 1, y0 + h - 1), radius=r, fill="white")
 
 
+def draw_status_bar(draw):
+    """Draw the yellow-band status bar: clock on the left, battery icon on
+    the right (a placeholder for now; the real level comes later).
+
+    time.strftime("%H:%M") -> the Pi's current time as text, e.g. "14:05"
+    draw.rectangle((x0, y0, x1, y1), outline=..., fill=...) -> corners are
+        inclusive pixels; outline draws the edge, fill fills the inside.
+    The icon sits at x 110-125, y 4-11, the corner-icon spot from the eye
+    spec (sun, moon, battery and drop will all go here later).
+    Returns: nothing.
+    """
+    draw.text((2, 2), time.strftime("%H:%M"), font=STATUS_FONT, fill="white")
+    draw.rectangle((110, 4, 123, 11), outline="white")   # battery body
+    draw.rectangle((124, 6, 125, 9), fill="white")       # battery tip
+    draw.rectangle((112, 6, 119, 9), fill="white")       # charge level (~2/3)
+
+
 def show_eyes(device, h):
-    """Draw both eyes at height h and send the frame to the screen.
+    """Draw the status bar and both eyes at height h, then send the frame.
 
     `with canvas(device) as draw:` makes a blank black 128x64 image and gives
     you a drawing object for it. When the `with` block ends, canvas() sends
@@ -116,6 +152,7 @@ def show_eyes(device, h):
     """
     t0 = time.perf_counter()               # high-resolution timer, in seconds
     with canvas(device) as draw:
+        draw_status_bar(draw)
         draw_eye(draw, LEFT_EYE_X, EYE_Y, EYE_W, h)
         draw_eye(draw, RIGHT_EYE_X, EYE_Y, EYE_W, h)
     return (time.perf_counter() - t0) * 1000
