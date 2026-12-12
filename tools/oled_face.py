@@ -12,7 +12,6 @@ Usage (from the repo root, inside the venv):
     python tools/oled_face.py --list          # print every mood, info state and clip name
     python tools/oled_face.py --stats         # also print render/send times every 5 s
     python tools/oled_face.py --24h           # 24-hour clock (default is 12-hour)
-    python tools/oled_face.py --clear-band    # cut tall eyes off at the yellow line
 
 Keys (interactive mode):
     n / p     next / previous mood or info state (moods first, then info states)
@@ -29,11 +28,14 @@ Screen layout on the two-tone panel:
                 thinking dots and update spinner in between
     rows 16-63  blue area: the eyes and the accessories drawn around them
                 (sunglasses, rain, "!", "?", sound waves, ...)
-    Extra-tall eyes (surprised, curious, alarm, timer_done, and the raised
-    eyes in thinking/updating) reach a few rows into the yellow band; use
-    --clear-band to cut them off at the line instead. Three accessories sit
-    below the bottom of this screen and don't show: lonely's tear, shy's
-    blush and walking's dust.
+    The eyes never go into the yellow band: fit_eyes() slides the face down
+    (and squashes extra-tall eyes like alarm or surprised a little) until
+    they fit in the blue area. Accessories that belong to the face, like the
+    party hat and the music notes, may still reach into the yellow band.
+    It also keeps them from running off the bottom edge, so looking up or
+    down moves the eyes only a few pixels (left/right keeps its full range).
+    Three accessories sit below the bottom of this screen and don't show:
+    lonely's tear, shy's blush and walking's dust.
 
 How this fits with the rest of the repo:
     buddy_face/expressions.py  what every face looks like      -> unchanged
@@ -61,7 +63,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))   # so "import buddy_face" finds the package
 sys.path.insert(0, HERE)                        # so "import preview" works for --demo
 from buddy_face.expressions import CLIPS, GLYPHS, MOODS, STATES   # noqa: E402
-from buddy_face.face import (MonoCanvas, Player, Target, contrast_for,  # noqa: E402
+from buddy_face.face import (MonoCanvas, Player, Target, apply_blink, contrast_for,  # noqa: E402
                              disc_points, draw_acc, draw_eyes, draw_glyph, draw_part)
 
 # ---------------------------------------------------------------------------
@@ -84,8 +86,16 @@ EYES = Target("desk_oled", 128, 64, SCALE, 64 - 160 * SCALE, 40 - 85 * SCALE, mo
 # For things we move into the yellow band we pick our own positions in pixels,
 # so these targets have no offset: pixel = design * scale.
 BAND = Target("desk_oled_band", 128, 64, SCALE, 0.0, 0.0, mono=True)
+
+# Scratch target for measuring the eyes (see fit_eyes): the same mapping as
+# EYES, but drawn 32 px lower on a 128-row canvas, so parts of an eye that
+# are above or below the real screen still get drawn and can be measured.
+MEASURE_PAD = 32
+MEASURE = Target("desk_oled_measure", 128, 128, SCALE, EYES.ox, EYES.oy + MEASURE_PAD, mono=True)
 CLOCK = Target("desk_oled_clock", 128, 64, 0.5, 0.0, 0.0, mono=True)
 
+SCREEN_H = 64
+BLUE_TOP = 16         # first blue row; rows 0-15 are the yellow band
 BAND_MID = 7.5        # vertical center of the yellow band (rows 0-15)
 ON = 0xFFFFFF         # any color other than face.BG turns pixels on
 ICON_MAX_H = 12       # corner icons are shrunk to fit in this many rows...
@@ -258,14 +268,112 @@ def draw_clock(canvas, pose, use_24h):
             x += 8
 
 
-def render_frame(canvas, pose, now, show_clock=True, use_24h=False, clear_band=False):
-    """Draw one complete frame into `canvas` (cleared first).
+def lit_rows(canvas):
+    """Find the first and last row that have any pixel turned on.
+
+    Works one page (8 rows) at a time: OR-ing together the 128 bytes of a
+    page gives a single byte whose bit k is 1 if row page*8 + k has a lit
+    pixel anywhere across the screen. Much faster than checking all 8192
+    pixels one by one.
+
+    Args:
+      canvas : a MonoCanvas.
+    Returns: (top, bottom) row numbers, or (None, None) if nothing is lit.
+    """
+    top = bottom = None
+    for page in range(canvas.height // 8):
+        mask = 0
+        for byte in canvas.buf[page * canvas.width:(page + 1) * canvas.width]:
+            mask |= byte
+        for k in range(8):
+            if mask >> k & 1:                    # is bit k set?
+                row = page * 8 + k
+                if top is None:
+                    top = row
+                bottom = row
+    return top, bottom
+
+
+def fit_eyes(pose, phase):
+    """Make sure both eyes stay inside the blue area (rows BLUE_TOP-63).
+
+    The renderer draws some faces taller or higher than the blue area: the
+    big eyes in surprised/alarm/timer_done, the raised eyes in thinking and
+    updating, and any glance upward. This draws just the eyes on a scratch
+    canvas, measures which rows they cover with lit_rows(), and adjusts.
+    The scratch canvas (MEASURE target) has 32 extra rows above and below
+    the screen, so an eye that sticks out past the top edge is measured at
+    its full height instead of only the part that would be visible.
+
+    The adjustments:
+
+      - eyes taller than the blue area (48 rows): squash them vertically
+        with face.apply_blink(pose, factor), the same function the blink
+        uses (it scales each eye's height around its own center), then
+        measure again;
+      - eyes that fit but start above row 16: slide the whole face down by
+        raising pose.dy. dy is in design units, so the pixel distance is
+        divided by SCALE. Moving the whole face (not just the eyes) keeps
+        face accessories like the party hat sitting where they belong.
+      - eyes that run off the bottom edge (looking down): slide the face
+        back up the same way, so glances up and down both move the eyes a
+        few pixels without cutting them off.
+
+    Strokes (happy arcs) don't shrink with apply_blink and pixels round, so
+    it repeats the measure-and-adjust step (usually 1-3 rounds, at most 6);
+    render_frame wipes any leftover rows afterward as a last resort.
+
+    Args:
+      pose  : this frame's pose (from Player.update()).
+      phase : wobble phase for queasy eyes, same value draw_pose would use.
+    Returns: (fitted_pose, eye_canvas)
+      fitted_pose : the adjusted pose; use it for the face accessories too.
+      eye_canvas  : a 128 x 64 MonoCanvas with just the eyes drawn.
+    """
+    room = SCREEN_H - BLUE_TOP                   # 48 rows of blue
+    p = pose
+    fits = False
+    for _ in range(6):
+        scratch = MonoCanvas(128, SCREEN_H + 2 * MEASURE_PAD)
+        draw_eyes(scratch, MEASURE, p, phase)
+        top, bottom = lit_rows(scratch)
+        if top is None:                          # nothing to draw (e.g. eyes closed to 0)
+            fits = True
+            break
+        top -= MEASURE_PAD                       # back to real screen rows
+        bottom -= MEASURE_PAD
+        height = bottom - top + 1
+        if height > room:
+            p = apply_blink(p, room / height)    # too tall: squash, then measure again
+        elif top < BLUE_TOP:
+            p = replace(p, dy=p.dy + (BLUE_TOP - top) / SCALE)   # slide the face down
+        elif bottom > SCREEN_H - 1:
+            p = replace(p, dy=p.dy - (bottom - (SCREEN_H - 1)) / SCALE)   # slide it back up
+        else:
+            fits = True                          # fits inside rows BLUE_TOP..63
+            break
+
+    layer = MonoCanvas(128, SCREEN_H)
+    if fits:
+        # The scratch drawing is the real one moved down exactly 32 rows =
+        # 4 whole pages, so its pages 4-11 ARE this frame's eye layer, pixel
+        # for pixel. Copying those 1024 bytes saves drawing the eyes again.
+        start = (MEASURE_PAD // 8) * 128
+        layer.buf[:] = scratch.buf[start:start + len(layer.buf)]
+    else:
+        draw_eyes(layer, EYES, p, phase)         # gave up adjusting: draw for real
+    return p, layer
+
+
+def render_frame(canvas, pose, now, show_clock=True, use_24h=False):
+    """Draw one complete frame into `canvas`.
 
     Order:
-      1. eyes, with face.draw_eyes, in the blue area (EYES target)
-      2. accessories that stay with the face, also with the EYES target
-      3. (only with clear_band) wipe the yellow band, cutting off anything
-         from steps 1-2 that reached into it
+      1. eyes, fitted into the blue area by fit_eyes()
+      2. wipe the yellow band (rows 0-15). After fit_eyes() there's normally
+         nothing there; this just guarantees the eyes are never yellow.
+      3. accessories that stay with the face (party hat, notes, shades, ...),
+         drawn AFTER the wipe so they may reach into the yellow band
       4. clock, corner icons and band items in the yellow band, using a copy
          of the pose with face_tilt/dx/dy set to 0, so motion like "shake" or
          "bob" moves the face but not the status bar
@@ -276,19 +384,16 @@ def render_frame(canvas, pose, now, show_clock=True, use_24h=False, clear_band=F
       now        : the same clock in ms (animates dots, spinner, wobble).
       show_clock : draw the clock top-left.
       use_24h    : 24-hour clock instead of 12-hour.
-      clear_band : cut the face off at the yellow line. Tall eyes (surprised,
-                   alarm, ...) then get flat tops instead of yellow tips.
     """
-    canvas.clear()
     phase = 2 * math.pi * (now % 900) / 900          # wobble phase, same as face.draw_pose
     face_accs, corner, band = split_accs(pose.accs)
-    draw_eyes(canvas, EYES, pose, phase)
+    fitted, eyes = fit_eyes(pose, phase)
+    canvas.buf[:] = eyes.buf                         # start the frame from the eye layer
+    # Rows 0-15 are pages 0 and 1 of the SSD1306 layout: the first
+    # 2 x 128 = 256 bytes of the buffer. Zeroing them turns those pixels off.
+    canvas.buf[0:2 * 128] = bytes(2 * 128)
     for acc in face_accs:
-        draw_acc(canvas, EYES, pose, acc, now)
-    if clear_band:
-        # Rows 0-15 are pages 0 and 1 of the SSD1306 layout: the first
-        # 2 x 128 = 256 bytes of the buffer. Zero them = turn those pixels off.
-        canvas.buf[0:256] = bytes(256)
+        draw_acc(canvas, EYES, fitted, acc, now)
     flat = replace(pose, face_tilt=0.0, dx=0.0, dy=0.0)
     if show_clock:
         draw_clock(canvas, flat, use_24h)
@@ -493,8 +598,6 @@ def parse_args():
     p.add_argument("--stats", action="store_true", help="print render/send times every 5 seconds")
     p.add_argument("--no-clock", action="store_true", help="hide the clock")
     p.add_argument("--24h", dest="use_24h", action="store_true", help="24-hour clock")
-    p.add_argument("--clear-band", action="store_true",
-                   help="cut the face off at the yellow line (tall eyes get flat tops)")
     return p.parse_args()
 
 
@@ -542,7 +645,7 @@ def main():
                     pose, anim = ctl.player.update(now), now
 
                 r0 = time.perf_counter()
-                render_frame(canvas, pose, anim, not args.no_clock, args.use_24h, args.clear_band)
+                render_frame(canvas, pose, anim, not args.no_clock, args.use_24h)
                 r1 = time.perf_counter()
                 level = contrast_for(pose)               # dim states lower the panel's contrast
                 if level != last_contrast:
