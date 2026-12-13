@@ -1,35 +1,24 @@
 #include <Arduino.h>
+#include <NimBLEDevice.h>
 
-const int LED_PIN = LED_BUILTIN;              // GPIO21 on the XIAO ESP32-S3
-const unsigned long BLINK_INTERVAL_MS = 500;  // time between LED flips
 
-unsigned long lastToggleMs = 0;  // when we last flipped the LED
-bool ledOn = false;              // whether the LED is on right now
-unsigned long blinkCount = 0;    // how many times it has turned on
+//settings
+static const char* DEVICE_NAME = "Keychain Buddy";
 
-void setup() {
-  pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, HIGH);   // HIGH = off on this board
+//apple media service (AMS) on the iphone. 
+static NimBLEUUID AMS_SERVICE_UUID("89D3502B-0F36-433A-8EF4-C502AD55F8DC");
 
-  Serial.begin(115200);
-  unsigned long start = millis();
-  while (!Serial && millis() - start < 3000) {
-    delay(10);
-  }
-  Serial.println("Keychain Buddy: hello from the XIAO ESP32-S3!");
-}
+const int LED_PIN = LED_BUILTIN;
 
-void loop() {
-  unsigned long now = millis();
+//shared state
+volatile bool phoneConnected = false;
+volatile bool phonePaired = false;
 
-  if (now - lastToggleMs >= BLINK_INTERVAL_MS) {
-    lastToggleMs = now;
-    ledOn = !ledOn;
-    digitalWrite(LED_PIN, ledOn ? LOW : HIGH);   // LOW turns it on
+//reacting to bluetooth events
 
-    if (ledOn) {
-      blinkCount++;
-      Serial.printf("blink %lu\n", blinkCount);
+class ServerCallbacks : public NimBLEServerCallbacks {
+  public:
+    void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo){
+      
     }
-  }
-}
+};
