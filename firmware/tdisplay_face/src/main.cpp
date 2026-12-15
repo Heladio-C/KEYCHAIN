@@ -5,6 +5,7 @@
 //
 // Buttons: BOOT (GPIO0) = next face        KEY (GPIO14) = next reaction clip
 // Serial (115200): set_mood <name> | play_clip <name> | look_at <x> <y> | list | demo | stats
+//                  bench (time drawing on this chip)
 //
 // How one frame gets to the screen:
 //   player.update()   works out the face for this moment (mood, blink, gaze...)
@@ -14,9 +15,12 @@
 //   onFrameSent()     DMA is done, so `frame` may be drawn into again
 
 #include <Arduino.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"     // uxTaskGetStackHighWaterMark
+#include "esp_cpu.h"           // esp_cpu_get_cycle_count
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
 #if __has_include("esp_lcd_io_i80.h")
@@ -342,6 +346,66 @@ static void printStats(uint32_t now) {
   statSince = now;
 }
 
+// ---------------------------------------------------------------------------
+// `bench`: measure on the real chip instead of guessing
+// ---------------------------------------------------------------------------
+
+// Draw one face `reps` times into the frame buffer (not sent to the screen).
+// Returns the average milliseconds per drawing.
+static float msPerDraw(uint8_t face, int reps) {
+  uint32_t start = micros();
+  for (int i = 0; i < reps; i++) {
+    fillFrame(bf::DESK.bg);
+    bf::drawPose(canvas, bf::DESK, bf::poseAt(face), (uint32_t)i * 33);
+  }
+  return (micros() - start) / 1000.0f / reps;
+}
+
+// `volatile` tells the compiler these can change at any moment, so it can't
+// work the answers out ahead of time or skip the operations being timed.
+static volatile int32_t benchA = 1234567, benchB = 123;
+static volatile int64_t benchA64 = 1234567890123LL, benchB64 = 12345678;
+static volatile float benchF = 12345.678f;
+static volatile int32_t benchSink;
+
+// CPU clock cycles (240 per microsecond) for one run of `op`, minus `base`,
+// the cost of the loop and of reading/writing the volatile variables.
+template <typename Op>
+static uint32_t cyclesPer(Op op, uint32_t base) {
+  const uint32_t n = 2000;
+  uint32_t c0 = esp_cpu_get_cycle_count();
+  for (uint32_t i = 0; i < n; i++) op();
+  uint32_t per = (esp_cpu_get_cycle_count() - c0) / n;
+  return per > base ? per - base : 0;
+}
+
+static void runBench() {
+  waitForPanel();   // DMA must be done with the frame buffer before we draw into it
+  Serial.println("bench: ms to draw one face");
+  const char* names[] = {"dizzy", "happy", "laughing", "sleepy", "neutral"};
+  for (const char* name : names) {
+    int id = bf::findPose(name);
+    if (id < 0) continue;
+    Serial.printf("  %-9s %6.2f\n", name, msPerDraw((uint8_t)id, 10));
+    delay(1);   // let the other tasks run between measurements
+  }
+  float avg = 0;
+  for (uint8_t id = 0; id < FACE_COUNT; id++) {
+    avg += msPerDraw(id, 3);
+    delay(1);
+  }
+  Serial.printf("  all %u faces, average %6.2f\n", FACE_COUNT, avg / FACE_COUNT);
+
+  uint32_t base = cyclesPer([] { benchSink = benchA; }, 0);
+  uint32_t div32 = cyclesPer([] { benchSink = benchA / benchB; }, base);
+  uint32_t div64 = cyclesPer([] { benchSink = (int32_t)(benchA64 / benchB64); }, base);
+  uint32_t sqrtc = cyclesPer([] { benchSink = (int32_t)sqrtf(benchF); }, base);
+  Serial.printf("cycles per operation: 32-bit divide %lu, 64-bit divide %lu, sqrtf %lu (loop itself: %lu)\n",
+                (unsigned long)div32, (unsigned long)div64, (unsigned long)sqrtc, (unsigned long)base);
+  Serial.printf("loop() stack never used so far: %u bytes (of 8192)\n", (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  xSemaphoreGive(panelFree);   // hand the frame buffer back to the drawing loop
+}
+
 static void handleCommand(char* cmd, uint32_t now) {
   char* verb = strtok(cmd, " \t");
   if (!verb) return;
@@ -364,8 +428,13 @@ static void handleCommand(char* cmd, uint32_t now) {
     Serial.println("ok");
   } else if (!strcmp(verb, "stats")) {
     printStats(now);
+  } else if (!strcmp(verb, "bench")) {
+    runBench();
+    statFrames = 0;   // the bench paused drawing; start the stats over
+    statDrawUs = 0;
+    statSince = millis();
   } else {
-    Serial.println("commands: set_mood <name> | play_clip <name> | look_at <x> <y> | list | demo | stats");
+    Serial.println("commands: set_mood <name> | play_clip <name> | look_at <x> <y> | list | demo | stats | bench");
   }
 }
 

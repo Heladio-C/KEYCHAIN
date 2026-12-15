@@ -99,71 +99,154 @@ inline int32_t floorDiv32(int32_t a, int32_t b) {
 }
 inline int32_t ceilDiv32(int32_t a, int32_t b) { return -floorDiv32(-a, b); }
 
+// floor(N / a) for N = n0, n0 + step, n0 + 2*step, ... with one division at the start.
+// It keeps the quotient q and remainder r (0 <= r < a). Each step adds the step's own
+// quotient and remainder, and carries 1 into q when r reaches a: the same trick
+// Bresenham's line algorithm uses. a must be > 0.
+struct FloorStepper {
+  int32_t q, r, a, dq, dr;
+  void start(int32_t n0, int32_t step, int32_t a_) {
+    a = a_;
+    q = floorDiv32(n0, a);
+    r = n0 - q * a;
+    dq = floorDiv32(step, a);
+    dr = step - dq * a;
+  }
+  void next() {
+    q += dq;
+    r += dr;
+    if (r >= a) {
+      r -= a;
+      q++;
+    }
+  }
+};
+
 // Even-odd scanline fill: for each row, intersect the row's center line with every
 // edge, sort the crossings, paint between pairs. Pixel centers inside are painted.
 // Points are snapped to a 1/16 px grid and crossings use integer math only, so the
 // result is exact and matches face.py even when an edge hits a pixel center.
+//
+// face.py tests every edge on every row. Here (when the numbers fit in 32 bits,
+// which covers every normal face) each edge is only visited on the rows it
+// crosses, and its crossing is stepped from row to row with a FloorStepper
+// instead of divided out. Same crossings, far less work.
+struct FillEdge {
+  FloorStepper x;   // x.q = first pixel whose center is right of the crossing
+  int16_t first, last;  // rows this edge crosses
+};
+static FillEdge s_edges[BF_MAX_PTS + 1];
+static uint8_t s_edgeOrder[BF_MAX_PTS + 1];   // edges sorted by first row
+static uint8_t s_active[BF_MAX_PTS + 1];      // edges crossing the current row
+static int32_t s_xs[BF_MAX_PTS + 2];          // crossings on the current row
+
 void fillPolygon(const Canvas& c, const Pt* pts, int n, uint32_t color) {
   if (n < 3) return;
   int32_t qx[BF_MAX_PTS + 1], qy[BF_MAX_PTS + 1];
   if (n > BF_MAX_PTS + 1) n = BF_MAX_PTS + 1;
-  int32_t miny = 0, maxy = 0;
+  int32_t miny = 0, maxy = 0, maxAbs = 0;
   for (int i = 0; i < n; i++) {
     qx[i] = (int32_t)floorf(clampf(pts[i].x, -100000.0f, 100000.0f) * SUB + 0.5f);
     qy[i] = (int32_t)floorf(clampf(pts[i].y, -100000.0f, 100000.0f) * SUB + 0.5f);
     if (i == 0 || qy[i] < miny) miny = qy[i];
     if (i == 0 || qy[i] > maxy) maxy = qy[i];
+    int32_t ax = qx[i] < 0 ? -qx[i] : qx[i], ay = qy[i] < 0 ? -qy[i] : qy[i];
+    if (ax > maxAbs) maxAbs = ax;
+    if (ay > maxAbs) maxAbs = ay;
   }
   const int32_t half = SUB / 2;
   int y0 = (int)ceilDiv(miny - half, SUB);
   int y1 = (int)floorDiv(maxy - half, SUB);
   if (y0 < 0) y0 = 0;
   if (y1 > c.height - 1) y1 = c.height - 1;
-  // Within +-512 px (and canvases up to 1024 px) every product below fits in 32 bits,
-  // and the ESP32-S3 divides 32-bit numbers in hardware. 64-bit division is a slow
-  // software routine there, so it is only the fallback. Both give the same answer.
-  int32_t maxAbs = 0;
-  for (int i = 0; i < n; i++) {
-    int32_t ax = qx[i] < 0 ? -qx[i] : qx[i], ay = qy[i] < 0 ? -qy[i] : qy[i];
-    if (ax > maxAbs) maxAbs = ax;
-    if (ay > maxAbs) maxAbs = ay;
-  }
-  const bool fits32 = maxAbs <= 512 * SUB && c.height <= 1024;
-  int32_t xs[BF_MAX_PTS];
-  for (int y = y0; y <= y1; y++) {
-    int32_t sy = y * SUB + half;
-    int m = 0;
-    for (int i = 0, j = n - 1; i < n; j = i++) {
-      int32_t xi = qx[i], yi = qy[i], xj = qx[j], yj = qy[j];
-      if ((yi <= sy && sy < yj) || (yj <= sy && sy < yi)) {
-        if (m >= BF_MAX_PTS) continue;
-        if (fits32) {
-          int32_t d = yj - yi;
-          int32_t num = xi * d + (sy - yi) * (xj - xi) - half * d;
-          int32_t den = SUB * d;
-          if (den < 0) { num = -num; den = -den; }
-          xs[m++] = ceilDiv32(num, den);
-        } else {
-          int64_t d = (int64_t)yj - yi;
-          int64_t num = (int64_t)xi * d + (int64_t)(sy - yi) * (xj - xi) - (int64_t)half * d;
-          int64_t den = (int64_t)SUB * d;
-          if (den < 0) { num = -num; den = -den; }
-          xs[m++] = (int32_t)ceilDiv(num, den);
-        }
-      }
-    }
-    for (int i = 1; i < m; i++) {  // insertion sort: m is tiny
-      int32_t v = xs[i];
+  if (y0 > y1) return;
+
+  // Paint between pairs of sorted crossings xs[0..m-1] on row y.
+  auto paintRow = [&](int y, int m) {
+    for (int i = 1; i < m; i++) {  // insertion sort: m is tiny (usually 2)
+      int32_t v = s_xs[i];
       int j = i - 1;
-      while (j >= 0 && xs[j] > v) { xs[j + 1] = xs[j]; j--; }
-      xs[j + 1] = v;
+      while (j >= 0 && s_xs[j] > v) {
+        s_xs[j + 1] = s_xs[j];
+        j--;
+      }
+      s_xs[j + 1] = v;
     }
     for (int q = 0; q + 1 < m; q += 2) {
-      int a = xs[q], b = xs[q + 1] - 1;
+      int a = s_xs[q], b = s_xs[q + 1] - 1;
       if (a < 0) a = 0;
       if (b > c.width - 1) b = c.width - 1;
       if (b >= a) c.span(c.ctx, y, a, b, color);
     }
+  };
+
+  if (maxAbs > 512 * SUB || c.height > 1024) {
+    // Far-off points: 64-bit math (a slow software routine on the ESP32), every edge every row.
+    for (int y = y0; y <= y1; y++) {
+      int32_t sy = y * SUB + half;
+      int m = 0;
+      for (int i = 0, j = n - 1; i < n; j = i++) {
+        int32_t xi = qx[i], yi = qy[i], xj = qx[j], yj = qy[j];
+        if ((yi <= sy && sy < yj) || (yj <= sy && sy < yi)) {
+          int64_t d = (int64_t)yj - yi;
+          int64_t num = (int64_t)xi * d + (int64_t)(sy - yi) * (xj - xi) - (int64_t)half * d;
+          int64_t den = (int64_t)SUB * d;
+          if (den < 0) { num = -num; den = -den; }
+          s_xs[m++] = (int32_t)ceilDiv(num, den);
+        }
+      }
+      paintRow(y, m);
+    }
+    return;
+  }
+
+  // Set up each non-horizontal edge. It crosses row centers sy with lo <= sy < hi.
+  // Its crossing is ceil(num / den) with
+  //   num = xi*d + (sy - yi)*(xj - xi) - half*d,  den = SUB*d,  d = yj - yi
+  // (both negated when d < 0), and num changes by SUB*(xj - xi) per row.
+  int ne = 0;
+  for (int i = 0, j = n - 1; i < n; j = i++) {
+    int32_t xi = qx[i], yi = qy[i], xj = qx[j], yj = qy[j];
+    int32_t d = yj - yi;
+    if (d == 0) continue;
+    int32_t lo = d > 0 ? yi : yj, hi = d > 0 ? yj : yi;
+    int32_t first = ceilDiv32(lo - half, SUB);          // first row with sy >= lo
+    int32_t last = ceilDiv32(hi - half, SUB) - 1;       // last row with sy < hi
+    if (first < y0) first = y0;
+    if (last > y1) last = y1;
+    if (first > last) continue;
+    int32_t sy = first * SUB + half;
+    int32_t num = xi * d + (sy - yi) * (xj - xi) - half * d;
+    int32_t den = SUB * d, step = SUB * (xj - xi);
+    if (den < 0) {
+      num = -num;
+      den = -den;
+      step = -step;
+    }
+    FillEdge& e = s_edges[ne];
+    e.x.start(num + den - 1, step, den);   // ceil(num / den) = floor((num + den - 1) / den)
+    e.first = (int16_t)first;
+    e.last = (int16_t)last;
+    int p = ne++;                          // keep s_edgeOrder sorted by first row
+    while (p > 0 && s_edges[s_edgeOrder[p - 1]].first > first) {
+      s_edgeOrder[p] = s_edgeOrder[p - 1];
+      p--;
+    }
+    s_edgeOrder[p] = (uint8_t)(ne - 1);
+  }
+
+  int next = 0, na = 0;
+  for (int y = y0; y <= y1; y++) {
+    while (next < ne && s_edges[s_edgeOrder[next]].first == y) s_active[na++] = s_edgeOrder[next++];
+    int m = 0, keep = 0;
+    for (int k = 0; k < na; k++) {
+      FillEdge& e = s_edges[s_active[k]];
+      s_xs[m++] = e.x.q;
+      e.x.next();
+      if (e.last > y) s_active[keep++] = s_active[k];   // still crosses the next row
+    }
+    na = keep;
+    paintRow(y, m);
   }
 }
 
@@ -185,12 +268,16 @@ void discPts(Pt* out, float cx, float cy, float r) {
 // the runs are merged and each merged run is painted once.
 //
 // Everything is whole numbers on the 1/16 px grid (no rounding), so face.py makes
-// exactly the same choices. All products stay below 2^31 for canvases up to
-// 1024 px, so the ESP32-S3 can use its fast 32-bit divide.
+// exactly the same choices. face.py divides on every row, which is easier to read.
+// Here the same numbers are stepped from row to row instead (see FloorStepper),
+// and the round-end widths are remembered, because divisions and square roots are
+// the slow part on the ESP32-S3. tests/compare.py checks both give the same pixels.
+// All values stay below 2^31 for canvases up to 1024 px.
 // ---------------------------------------------------------------------------
 
 const int STROKE_MAX_PTS = 96;        // longest polyline (the spiral uses 65 points)
 const float STROKE_LIMIT = 512.0f;    // points and half widths are clamped to +-512 px
+const int32_t ROOT_MEMO = 1024;       // remember round-end widths for h up to 1024 (64 px)
 
 // Largest m with m * m <= v. sqrtf gets close; the loops make it exact.
 inline int64_t isqrt64(int64_t v) {
@@ -200,7 +287,7 @@ inline int64_t isqrt64(int64_t v) {
   while ((m + 1) * (m + 1) <= v) m++;
   return m;
 }
-// The same for v < 2^30 with 32-bit math (used once per row per round end).
+// The same for v < 2^30 with 32-bit math.
 inline int32_t isqrt32(int32_t v) {
   if (v <= 0) return 0;
   int32_t m = (int32_t)sqrtf((float)v);
@@ -209,57 +296,56 @@ inline int32_t isqrt32(int32_t v) {
   return m;
 }
 
-struct Capsule {
-  int32_t ax, ay, bx, by;  // segment end points (1/16 px)
-  int32_t dx, dy, l2;      // B - A and its squared length
-  int32_t m;               // isqrt(h^2 * l2): how far `cross` may go for the straight part
-  int32_t ylo, yhi;        // the capsule only touches row centers in [ylo, yhi]
-};
-
-// Narrow [ulo, uhi] to the whole numbers u with lo <= a * u <= hi.
-// Returns false when nothing is left.
-inline bool narrowLinear(int32_t a, int32_t lo, int32_t hi, int32_t& ulo, int32_t& uhi) {
-  if (a == 0) return lo <= 0 && 0 <= hi && ulo <= uhi;   // holds for every u, or for none
-  if (a < 0) {                                           // a*u in [lo, hi]  <=>  (-a)*u in [-hi, -lo]
+// Start steppers for the whole numbers u with lo <= a*u <= hi on the first row, where
+// lo and hi change by loStep / hiStep per row. Afterwards uLo.q = ceil(lo / a) and
+// uHi.q = floor(hi / a) for the current row. a must not be 0.
+void startBounds(int32_t a, int32_t lo, int32_t loStep, int32_t hi, int32_t hiStep, FloorStepper& uLo,
+                 FloorStepper& uHi) {
+  if (a < 0) {  // a*u in [lo, hi]  <=>  (-a)*u in [-hi, -lo]
     a = -a;
-    int32_t t = lo;
+    int32_t t = lo, ts = loStep;
     lo = -hi;
+    loStep = -hiStep;
     hi = -t;
+    hiStep = -ts;
   }
-  int32_t l = ceilDiv32(lo, a), h = floorDiv32(hi, a);
-  if (l > ulo) ulo = l;
-  if (h < uhi) uhi = h;
-  return ulo <= uhi;
+  uLo.start(lo + a - 1, loStep, a);  // ceil(lo / a) = floor((lo + a - 1) / a)
+  uHi.start(hi, hiStep, a);
 }
 
-// The x range (1/16 px, inclusive) of points on the row line y = sy that capsule
-// c covers, considering whole-number x only. Returns false if it covers none.
-// A point is covered when its distance to the segment is <= h. That is the union of:
-//   * the two round ends: (x - ax)^2 + (sy - ay)^2 <= h^2  (same for B)
-//   * the straight part: 0 <= dot <= l2 and |cross| <= h * length, where for
-//     u = x - ax:  dot = u*dx + ry*dy  and  cross = u*dy - ry*dx  (ry = sy - ay)
-bool capsuleRow(const Capsule& c, int32_t h, int32_t sy, int32_t& xlo, int32_t& xhi) {
-  bool any = false;
-  for (int e = 0; e < 2; e++) {
-    int32_t ex = e ? c.bx : c.ax;
-    int32_t ry = sy - (e ? c.by : c.ay);
-    if (ry < -h || ry > h) continue;
-    int32_t r = isqrt32(h * h - ry * ry);   // h <= 512 px, so this stays below 2^26
-    if (!any || ex - r < xlo) xlo = ex - r;
-    if (!any || ex + r > xhi) xhi = ex + r;
-    any = true;
+// One segment of the stroke. For a point x on the row whose center is sy, with
+// u = x - ax and ry = sy - ay, the straight part of the capsule needs
+//   dot   = u*dx + ry*dy  in [0, l2]   (between the two ends)
+//   cross = u*dy - ry*dx  in [-m, m]   (no farther than h from the line)
+// Both are "a*u between two limits" whose limits change by a fixed amount per row.
+struct Capsule {
+  int32_t ax, ay, dx, dy, l2, m;
+  int32_t row0, row1;            // first and last pixel row the capsule can touch
+  FloorStepper dotLo, dotHi;     // u limits from dot   (only used if dx != 0)
+  FloorStepper crossLo, crossHi; // u limits from cross (only used if dy != 0)
+};
+
+// Scratch space. Static so it isn't on the stack (Arduino's loop() gets 8 KB);
+// the renderer is only ever called from one task.
+static Capsule s_caps[STROKE_MAX_PTS];
+static int32_t s_qx[STROKE_MAX_PTS], s_qy[STROKE_MAX_PTS];
+static int32_t s_endLo[STROKE_MAX_PTS], s_endHi[STROKE_MAX_PTS];
+static bool s_endOn[STROKE_MAX_PTS];
+static int16_t s_endRow[STROKE_MAX_PTS];  // the row s_endOn/Lo/Hi were worked out for
+static int16_t s_runA[STROKE_MAX_PTS], s_runB[STROKE_MAX_PTS];
+static int16_t s_root[ROOT_MEMO + 1];   // s_root[t] = isqrt(h^2 - t^2), or -1 if not worked out yet
+
+
+// Add run [a, b] to s_runA/s_runB, keeping them sorted by start (insertion sort).
+inline void insertRun(int& nr, int32_t a, int32_t b) {
+  int p = nr++;
+  while (p > 0 && s_runA[p - 1] > a) {
+    s_runA[p] = s_runA[p - 1];
+    s_runB[p] = s_runB[p - 1];
+    p--;
   }
-  if (c.l2 > 0) {
-    int32_t ry = sy - c.ay;
-    int32_t ulo = INT32_MIN, uhi = INT32_MAX;
-    if (narrowLinear(c.dx, -ry * c.dy, c.l2 - ry * c.dy, ulo, uhi) &&
-        narrowLinear(c.dy, ry * c.dx - c.m, ry * c.dx + c.m, ulo, uhi)) {
-      if (!any || c.ax + ulo < xlo) xlo = c.ax + ulo;
-      if (!any || c.ax + uhi > xhi) xhi = c.ax + uhi;
-      any = true;
-    }
-  }
-  return any;
+  s_runA[p] = (int16_t)a;
+  s_runB[p] = (int16_t)b;
 }
 
 // Thick polyline with round joins and caps (pixel coordinates).
@@ -267,70 +353,141 @@ void strokePolyline(const Canvas& c, const Pt* pts, int n, float width, uint32_t
   if (n < 1) return;
   if (n > STROKE_MAX_PTS) n = STROKE_MAX_PTS;
   const int32_t half = SUB / 2;
-  int32_t h = (int32_t)floorf(clampf(width / 2.0f, 0.0f, STROKE_LIMIT) * SUB + 0.5f);
+  const int32_t h = (int32_t)floorf(clampf(width / 2.0f, 0.0f, STROKE_LIMIT) * SUB + 0.5f);
   if (h <= 0) return;
+  const bool memo = h <= ROOT_MEMO;
+  if (memo)
+    for (int32_t t = 0; t <= h; t++) s_root[t] = -1;
 
-  // Snap the points to the 1/16 px grid and build one capsule per segment
-  // (a single point becomes one round dot).
-  int32_t qx[STROKE_MAX_PTS], qy[STROKE_MAX_PTS];
+  // Snap the points to the 1/16 px grid.
   for (int i = 0; i < n; i++) {
-    qx[i] = (int32_t)floorf(clampf(pts[i].x, -STROKE_LIMIT, STROKE_LIMIT) * SUB + 0.5f);
-    qy[i] = (int32_t)floorf(clampf(pts[i].y, -STROKE_LIMIT, STROKE_LIMIT) * SUB + 0.5f);
-  }
-  Capsule caps[STROKE_MAX_PTS];
-  int nc = n > 1 ? n - 1 : 1;
-  int32_t ymin = 0, ymax = 0;
-  for (int i = 0; i < nc; i++) {
-    int j = n > 1 ? i + 1 : i;
-    Capsule& k = caps[i];
-    k.ax = qx[i];
-    k.ay = qy[i];
-    k.bx = qx[j];
-    k.by = qy[j];
-    k.dx = k.bx - k.ax;
-    k.dy = k.by - k.ay;
-    k.l2 = k.dx * k.dx + k.dy * k.dy;
-    k.m = (int32_t)isqrt64((int64_t)h * h * k.l2);
-    k.ylo = (k.ay < k.by ? k.ay : k.by) - h;
-    k.yhi = (k.ay > k.by ? k.ay : k.by) + h;
-    if (i == 0 || k.ylo < ymin) ymin = k.ylo;
-    if (i == 0 || k.yhi > ymax) ymax = k.yhi;
+    s_qx[i] = (int32_t)floorf(clampf(pts[i].x, -STROKE_LIMIT, STROKE_LIMIT) * SUB + 0.5f);
+    s_qy[i] = (int32_t)floorf(clampf(pts[i].y, -STROKE_LIMIT, STROKE_LIMIT) * SUB + 0.5f);
+    s_endRow[i] = -1;   // round end not worked out for any row yet
   }
 
-  int y0 = ceilDiv32(ymin - half, SUB);
-  int y1 = floorDiv32(ymax - half, SUB);
+  // Rows the whole stroke can touch.
+  const int nc = n > 1 ? n - 1 : 1;   // a single point becomes one round dot
+  int32_t ymin = s_qy[0], ymax = s_qy[0];
+  for (int i = 1; i < n; i++) {
+    if (s_qy[i] < ymin) ymin = s_qy[i];
+    if (s_qy[i] > ymax) ymax = s_qy[i];
+  }
+  int y0 = ceilDiv32(ymin - h - half, SUB);
+  int y1 = floorDiv32(ymax + h - half, SUB);
   if (y0 < 0) y0 = 0;
   if (y1 > c.height - 1) y1 = c.height - 1;
+  if (y0 > y1) return;
 
-  int16_t runA[STROKE_MAX_PTS], runB[STROKE_MAX_PTS];
+  // One capsule per segment; its steppers start on the first row it is used.
+  for (int i = 0; i < nc; i++) {
+    int j = n > 1 ? i + 1 : i;
+    Capsule& k = s_caps[i];
+    k.ax = s_qx[i];
+    k.ay = s_qy[i];
+    k.dx = s_qx[j] - k.ax;
+    k.dy = s_qy[j] - k.ay;
+    k.l2 = k.dx * k.dx + k.dy * k.dy;
+    k.m = (int32_t)isqrt64((int64_t)h * h * k.l2);
+    int32_t top = k.ay < s_qy[j] ? k.ay : s_qy[j];
+    int32_t bottom = k.ay > s_qy[j] ? k.ay : s_qy[j];
+    k.row0 = ceilDiv32(top - h - half, SUB);
+    k.row1 = floorDiv32(bottom + h - half, SUB);
+    if (k.l2 == 0) continue;
+    int32_t first = k.row0 > y0 ? k.row0 : y0;
+    int32_t ry = first * SUB + half - k.ay;
+    if (k.dx != 0) startBounds(k.dx, -ry * k.dy, -SUB * k.dy, k.l2 - ry * k.dy, -SUB * k.dy, k.dotLo, k.dotHi);
+    if (k.dy != 0) startBounds(k.dy, ry * k.dx - k.m, SUB * k.dx, ry * k.dx + k.m, SUB * k.dx, k.crossLo, k.crossHi);
+  }
+
   for (int y = y0; y <= y1; y++) {
-    int32_t sy = y * SUB + half;   // row center
+    const int32_t sy = y * SUB + half;   // row center
+
+    // Each capsule's run = its two round ends + its straight part. Neighbouring
+    // capsules usually overlap, so a run that touches the previous one is merged
+    // into it right away ("chain"); only finished chains go into the sorted list.
     int nr = 0;
+    bool chain = false;
+    int32_t chainA = 0, chainB = 0;
     for (int i = 0; i < nc; i++) {
-      const Capsule& k = caps[i];
-      if (sy < k.ylo || sy > k.yhi) continue;
-      int32_t xlo, xhi;
-      if (!capsuleRow(k, h, sy, xlo, xhi)) continue;
+      Capsule& k = s_caps[i];
+      if (y < k.row0 || y > k.row1) continue;
+      bool any = false;
+      int32_t xlo = 0, xhi = 0;
+      for (int e = 0; e < 2; e++) {
+        int v = (e && n > 1) ? i + 1 : i;
+        if (s_endRow[v] != y) {   // first capsule on this row to need point v's round end
+          s_endRow[v] = (int16_t)y;
+          int32_t t = sy - s_qy[v];
+          if (t < 0) t = -t;
+          s_endOn[v] = t <= h;
+          if (s_endOn[v]) {       // |x - qx| <= isqrt(h^2 - t^2)
+            int32_t r;
+            if (memo) {
+              if (s_root[t] < 0) s_root[t] = (int16_t)isqrt32(h * h - t * t);
+              r = s_root[t];
+            } else {
+              r = isqrt32(h * h - t * t);
+            }
+            s_endLo[v] = s_qx[v] - r;
+            s_endHi[v] = s_qx[v] + r;
+          }
+        }
+        if (!s_endOn[v]) continue;
+        if (!any || s_endLo[v] < xlo) xlo = s_endLo[v];
+        if (!any || s_endHi[v] > xhi) xhi = s_endHi[v];
+        any = true;
+      }
+      if (k.l2 > 0) {
+        const int32_t ry = sy - k.ay;
+        bool ok = true;
+        int32_t ulo = INT32_MIN, uhi = INT32_MAX;
+        if (k.dx != 0) {
+          ulo = k.dotLo.q;
+          uhi = k.dotHi.q;
+          k.dotLo.next();
+          k.dotHi.next();
+        } else {
+          ok = ry * k.dy >= 0 && ry * k.dy <= k.l2;   // dot doesn't depend on u here
+        }
+        if (k.dy != 0) {
+          if (k.crossLo.q > ulo) ulo = k.crossLo.q;
+          if (k.crossHi.q < uhi) uhi = k.crossHi.q;
+          k.crossLo.next();
+          k.crossHi.next();
+        } else {
+          ok = ok && ry * k.dx >= -k.m && ry * k.dx <= k.m;   // neither does cross
+        }
+        if (ok && ulo <= uhi) {
+          if (!any || k.ax + ulo < xlo) xlo = k.ax + ulo;
+          if (!any || k.ax + uhi > xhi) xhi = k.ax + uhi;
+          any = true;
+        }
+      }
+      if (!any) continue;
       int32_t a = ceilDiv32(xlo - half, SUB);   // first pixel whose center is inside
       int32_t b = floorDiv32(xhi - half, SUB);  // last one
       if (a < 0) a = 0;
       if (b > c.width - 1) b = c.width - 1;
       if (a > b) continue;
-      int p = nr++;                             // insertion sort by start
-      while (p > 0 && runA[p - 1] > a) {
-        runA[p] = runA[p - 1];
-        runB[p] = runB[p - 1];
-        p--;
+      if (chain && a <= chainB + 1 && b >= chainA - 1) {   // overlaps or touches: grow the chain
+        if (a < chainA) chainA = a;
+        if (b > chainB) chainB = b;
+        continue;
       }
-      runA[p] = (int16_t)a;
-      runB[p] = (int16_t)b;
+      if (chain) insertRun(nr, chainA, chainB);
+      chain = true;
+      chainA = a;
+      chainB = b;
     }
+    if (chain) insertRun(nr, chainA, chainB);
+
     // Merge runs that overlap or touch, paint each merged run once.
     int i = 0;
     while (i < nr) {
-      int a = runA[i], b = runB[i];
-      for (i++; i < nr && runA[i] <= b + 1; i++)
-        if (runB[i] > b) b = runB[i];
+      int a = s_runA[i], b = s_runB[i];
+      for (i++; i < nr && s_runA[i] <= b + 1; i++)
+        if (s_runB[i] > b) b = s_runB[i];
       c.span(c.ctx, y, a, b, color);
     }
   }
