@@ -7,7 +7,7 @@ static const char* DEVICE_NAME = "Keychain Buddy";
 
 //apple media service (AMS) on the iphone. 
 static NimBLEUUID AMS_SERVICE_UUID("89D3502B-0F36-433A-8EF4-C502AD55F8DC");
-
+static NimBLEUUID AMS_ENTITY_UPDATE_UUID("2F7CABCE-808D-411F-9A0C-BB92BA96C102");
 
 //entity ids which thing the update is about 
 const uint8_t ENTITY_PLAYER = 0;
