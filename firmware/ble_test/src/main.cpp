@@ -8,11 +8,69 @@ static const char* DEVICE_NAME = "Keychain Buddy";
 //apple media service (AMS) on the iphone. 
 static NimBLEUUID AMS_SERVICE_UUID("89D3502B-0F36-433A-8EF4-C502AD55F8DC");
 
+
+//entity ids which thing the update is about 
+const uint8_t ENTITY_PLAYER = 0;
+const uint8_t ENTITY_TRACK = 2;
+
+//attribute ids for the player entity
+const uint8_t PLAYER_NAME = 0; // app name 
+const uint8_t PLAYER_PLAYBACK_INFO = 1; // state
+
+
+//attribute ids for the track entity
+const uint8_t TRACK_ARTIST = 0;
+const uint8_t TRACK_TITLE = 2;
+
+const uint8_t FLAG_TRUNCATED = 0x01;
+
 const int LED_PIN = LED_BUILTIN;
 
 //shared state
 volatile bool phoneConnected = false;
 volatile bool phonePaired = false;
+
+volatile bool amsSetupNeeded = false;
+volatile uint16_t phoneConnHandle = 0;
+
+// Runs on the Bluetooth task each time the iPhone sends an AMS update.
+// Packet layout: [entity ID][attribute ID][flags][value text...]
+void onEntityUpdate(NimBLERemoteCharacteristic* characteristic, uint8_t* data, size_t length, bool isNotify) {
+  if (length < 3) {
+    return;   // too short to hold the 3-byte header
+  }
+
+  uint8_t entity    = data[0];
+  uint8_t attribute = data[1];
+  uint8_t flags     = data[2];
+
+  std::string value(reinterpret_cast<const char*>(data + 3), length - 3);
+  if (flags & FLAG_TRUNCATED) {
+    value += "...";
+  }
+  if (value.empty()) {
+    value = "(none)";
+  }
+
+  if (entity == ENTITY_TRACK && attribute == TRACK_TITLE) {
+    Serial.printf("Title:  %s\n", value.c_str());
+  } else if (entity == ENTITY_TRACK && attribute == TRACK_ARTIST) {
+    Serial.printf("Artist: %s\n", value.c_str());
+  } else if (entity == ENTITY_PLAYER && attribute == PLAYER_NAME) {
+    Serial.printf("App:    %s\n", value.c_str());
+  } else if (entity == ENTITY_PLAYER && attribute == PLAYER_PLAYBACK_INFO) {
+    // The first character is the playback state
+    const char* state = "unknown";
+    switch (value[0]) {
+      case '0': state = "paused"; break;
+      case '1': state = "playing"; break;
+      case '2': state = "rewinding"; break;
+      case '3': state = "fast-forwarding"; break;
+    }
+    Serial.printf("State:  %s\n", state);
+  }
+}
+
 
 //reacting to bluetooth events
 
@@ -30,14 +88,18 @@ class ServerCallbacks : public NimBLEServerCallbacks {
       phonePaired = connInfo.isEncrypted();
       if (phonePaired) {
         Serial.printf("Paired! bonded=%s\n", connInfo.isBonded() ? "yes" : "no");
+        phoneConnHandle = connInfo.getConnHandle();
+        amsSetupNeeded = true;   // loop() will look for the music service
       } else {
         Serial.println("Pairing failed.");
         }
     }
     void onDisconnect(NimBLEServer* server, NimBLEConnInfo& connInfo, int reason) override {
-    phoneConnected = false;
-    phonePaired = false;
-    Serial.printf("Disconnected (reason 0x%03X). Advertising again.\n", reason);
+      phoneConnected = false;
+      phonePaired = false;
+      amsSetupNeeded = false;
+
+      Serial.printf("Disconnected (reason 0x%03X). Advertising again.\n", reason);
   }
 };
 
