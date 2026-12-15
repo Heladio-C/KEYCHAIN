@@ -29,7 +29,7 @@ from .expressions import (ACC_KINDS, CLIPS, FACE_CENTER, GLYPHS, HOME_L, HOME_R,
 
 # Curve resolution. The C++ port uses the exact same numbers.
 SEG_CORNER = 8     # line segments per rounded corner
-SEG_DISC = 16      # points on a round stroke cap
+SEG_DISC = 16      # points on a small filled circle (dots, spinner)
 SEG_ARC = 16       # segments along a happy-arc curve
 SEG_SPIRAL = 64    # segments along a spiral
 SEG_STAR = 6       # points per edge of a 4-point star
@@ -449,11 +449,59 @@ def fill_polygon(canvas, pts: list, color: int) -> None:
                 canvas.span(y, a, b, color)
 
 
+STROKE_MAX_PTS = 96      # longest polyline (the spiral uses 65 points)
+STROKE_LIMIT = 512.0     # points and half widths are clamped to +-512 px (same as the C++)
+
+
+def _narrow_linear(a: int, lo: int, hi: int, ulo: int, uhi: int):
+    """Narrow [ulo, uhi] to the whole numbers u with lo <= a*u <= hi.
+
+    Returns (ulo, uhi), or None when nothing is left.
+    """
+    if a == 0:
+        return (ulo, uhi) if lo <= 0 <= hi and ulo <= uhi else None
+    if a < 0:                       # a*u in [lo, hi]  <=>  (-a)*u in [-hi, -lo]
+        a, lo, hi = -a, -hi, -lo
+    ulo = max(ulo, -((-lo) // a))   # ceil(lo / a)
+    uhi = min(uhi, hi // a)         # floor(hi / a)
+    return (ulo, uhi) if ulo <= uhi else None
+
+
+def _capsule_row(cap: tuple, h: int, sy: int):
+    """x range (1/16 px, inclusive, whole numbers) that one capsule covers on row line y = sy.
+
+    A point is covered when its distance to the segment is <= h, which is the union of
+    the two round ends and the straight part (0 <= dot <= l2 and |cross| <= h * length).
+    Returns (xlo, xhi), or None when the capsule misses this row.
+    """
+    ax, ay, bx, by, dx, dy, l2, m = cap[:8]
+    lo = hi = None
+    for ex, ey in ((ax, ay), (bx, by)):
+        ry = sy - ey
+        if -h <= ry <= h:
+            r = math.isqrt(h * h - ry * ry)
+            lo = ex - r if lo is None else min(lo, ex - r)
+            hi = ex + r if hi is None else max(hi, ex + r)
+    if l2 > 0:
+        ry = sy - ay
+        big = 1 << 62
+        u = _narrow_linear(dx, -ry * dy, l2 - ry * dy, -big, big)
+        if u is not None:
+            u = _narrow_linear(dy, ry * dx - m, ry * dx + m, u[0], u[1])
+        if u is not None:
+            lo = ax + u[0] if lo is None else min(lo, ax + u[0])
+            hi = ax + u[1] if hi is None else max(hi, ax + u[1])
+    return None if lo is None else (lo, hi)
+
+
 def stroke_polyline(canvas, pts: list, width: float, color: int) -> None:
     """Draw a thick polyline with round joins and caps (pixel coordinates).
 
-    Each segment becomes a filled quad, and every vertex gets a filled disc,
-    so joints are smooth and ends are rounded.
+    Every segment, widened by half the width on all sides with round ends, is a
+    "capsule"; the stroke is the union of its capsules. For each pixel row we work
+    out exactly which pixel centers each capsule covers (one run, since a capsule
+    is convex), merge the runs, and paint each merged run once. All the math is in
+    whole numbers on the 1/16 px grid, so the C++ renderer matches bit for bit.
 
     Args:
       canvas : target canvas.
@@ -461,17 +509,46 @@ def stroke_polyline(canvas, pts: list, width: float, color: int) -> None:
       width  : line thickness in pixels.
       color  : 0xRRGGBB or BG.
     """
-    hw = width / 2
-    for i in range(len(pts) - 1):
-        (x0, y0), (x1, y1) = pts[i], pts[i + 1]
-        dx, dy = x1 - x0, y1 - y0
-        ln = math.hypot(dx, dy)
-        if ln < 1e-6:
-            continue
-        nx, ny = -dy / ln * hw, dx / ln * hw
-        fill_polygon(canvas, [(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)], color)
-    for (x, y) in pts:
-        fill_polygon(canvas, disc_points(x, y, hw), color)
+    if not pts:
+        return
+    pts = pts[:STROKE_MAX_PTS]
+    half = SUB // 2
+    h = math.floor(min(max(width / 2, 0.0), STROKE_LIMIT) * SUB + 0.5)
+    if h <= 0:
+        return
+    lim = STROKE_LIMIT
+    q = [(math.floor(min(max(x, -lim), lim) * SUB + 0.5), math.floor(min(max(y, -lim), lim) * SUB + 0.5))
+         for (x, y) in pts]
+    segs = list(zip(q, q[1:])) or [(q[0], q[0])]     # a single point becomes one round dot
+    caps = []
+    for (ax, ay), (bx, by) in segs:
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        caps.append((ax, ay, bx, by, dx, dy, l2, math.isqrt(h * h * l2), min(ay, by) - h, max(ay, by) + h))
+    y_start = max(0, -((half - min(c[8] for c in caps)) // SUB))   # ceil((ylo - half) / SUB)
+    y_end = min(canvas.height - 1, (max(c[9] for c in caps) - half) // SUB)
+    for y in range(y_start, y_end + 1):
+        sy = y * SUB + half
+        runs = []
+        for cap in caps:
+            if sy < cap[8] or sy > cap[9]:
+                continue
+            r = _capsule_row(cap, h, sy)
+            if r is None:
+                continue
+            a = max(-((half - r[0]) // SUB), 0)              # first pixel whose center is inside
+            b = min((r[1] - half) // SUB, canvas.width - 1)   # last one
+            if a <= b:
+                runs.append((a, b))
+        runs.sort()
+        i = 0
+        while i < len(runs):                                  # merge runs that overlap or touch
+            a, b = runs[i]
+            i += 1
+            while i < len(runs) and runs[i][0] <= b + 1:
+                b = max(b, runs[i][1])
+                i += 1
+            canvas.span(y, a, b, color)
 
 
 def draw_part(canvas, target: Target, pose: Pose, part: tuple, color: int) -> None:

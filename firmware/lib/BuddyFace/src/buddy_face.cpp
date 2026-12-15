@@ -18,7 +18,7 @@ namespace bf {
 namespace {
 
 const int SEG_CORNER = 8;    // segments per rounded corner
-const int SEG_DISC = 16;     // points on a round stroke cap
+const int SEG_DISC = 16;     // points on a small filled circle (dots, spinner)
 const int SEG_ARC = 16;      // segments along a happy arc
 const int SEG_SPIRAL = 64;   // segments along a spiral
 const int SEG_STAR = 6;      // points per star edge
@@ -91,6 +91,13 @@ inline int64_t floorDiv(int64_t a, int64_t b) {
   return q;
 }
 inline int64_t ceilDiv(int64_t a, int64_t b) { return -floorDiv(-a, b); }
+// The same in 32 bits (the ESP32-S3 has a hardware divider for these).
+inline int32_t floorDiv32(int32_t a, int32_t b) {
+  int32_t q = a / b;
+  if ((a % b) != 0 && a < 0) q--;
+  return q;
+}
+inline int32_t ceilDiv32(int32_t a, int32_t b) { return -floorDiv32(-a, b); }
 
 // Even-odd scanline fill: for each row, intersect the row's center line with every
 // edge, sort the crossings, paint between pairs. Pixel centers inside are painted.
@@ -112,6 +119,16 @@ void fillPolygon(const Canvas& c, const Pt* pts, int n, uint32_t color) {
   int y1 = (int)floorDiv(maxy - half, SUB);
   if (y0 < 0) y0 = 0;
   if (y1 > c.height - 1) y1 = c.height - 1;
+  // Within +-512 px (and canvases up to 1024 px) every product below fits in 32 bits,
+  // and the ESP32-S3 divides 32-bit numbers in hardware. 64-bit division is a slow
+  // software routine there, so it is only the fallback. Both give the same answer.
+  int32_t maxAbs = 0;
+  for (int i = 0; i < n; i++) {
+    int32_t ax = qx[i] < 0 ? -qx[i] : qx[i], ay = qy[i] < 0 ? -qy[i] : qy[i];
+    if (ax > maxAbs) maxAbs = ax;
+    if (ay > maxAbs) maxAbs = ay;
+  }
+  const bool fits32 = maxAbs <= 512 * SUB && c.height <= 1024;
   int32_t xs[BF_MAX_PTS];
   for (int y = y0; y <= y1; y++) {
     int32_t sy = y * SUB + half;
@@ -119,11 +136,20 @@ void fillPolygon(const Canvas& c, const Pt* pts, int n, uint32_t color) {
     for (int i = 0, j = n - 1; i < n; j = i++) {
       int32_t xi = qx[i], yi = qy[i], xj = qx[j], yj = qy[j];
       if ((yi <= sy && sy < yj) || (yj <= sy && sy < yi)) {
-        int64_t d = (int64_t)yj - yi;
-        int64_t num = (int64_t)xi * d + (int64_t)(sy - yi) * (xj - xi) - (int64_t)half * d;
-        int64_t den = (int64_t)SUB * d;
-        if (den < 0) { num = -num; den = -den; }
-        if (m < BF_MAX_PTS) xs[m++] = (int32_t)ceilDiv(num, den);
+        if (m >= BF_MAX_PTS) continue;
+        if (fits32) {
+          int32_t d = yj - yi;
+          int32_t num = xi * d + (sy - yi) * (xj - xi) - half * d;
+          int32_t den = SUB * d;
+          if (den < 0) { num = -num; den = -den; }
+          xs[m++] = ceilDiv32(num, den);
+        } else {
+          int64_t d = (int64_t)yj - yi;
+          int64_t num = (int64_t)xi * d + (int64_t)(sy - yi) * (xj - xi) - (int64_t)half * d;
+          int64_t den = (int64_t)SUB * d;
+          if (den < 0) { num = -num; den = -den; }
+          xs[m++] = (int32_t)ceilDiv(num, den);
+        }
       }
     }
     for (int i = 1; i < m; i++) {  // insertion sort: m is tiny
@@ -149,22 +175,164 @@ void discPts(Pt* out, float cx, float cy, float r) {
   }
 }
 
-// Thick polyline with round joins and caps: a quad per segment + a disc per vertex.
-void strokePolyline(const Canvas& c, const Pt* pts, int n, float width, uint32_t color) {
-  float hw = width / 2.0f;
-  for (int i = 0; i + 1 < n; i++) {
-    float x0 = pts[i].x, y0 = pts[i].y, x1 = pts[i + 1].x, y1 = pts[i + 1].y;
-    float dx = x1 - x0, dy = y1 - y0;
-    float ln = sqrtf(dx * dx + dy * dy);
-    if (ln < 1e-6f) continue;
-    float nx = -dy / ln * hw, ny = dx / ln * hw;
-    Pt quad[4] = {{x0 + nx, y0 + ny}, {x1 + nx, y1 + ny}, {x1 - nx, y1 - ny}, {x0 - nx, y0 - ny}};
-    fillPolygon(c, quad, 4, color);
+// ---------------------------------------------------------------------------
+// Thick lines ("strokes")
+//
+// A stroke segment widened by h on every side, with round ends, is a "capsule".
+// A whole stroke is the union of its segments' capsules, which also gives round
+// joins and caps. For each pixel row we work out exactly which pixel centers each
+// capsule covers. A capsule is convex, so that is always one run of pixels. Then
+// the runs are merged and each merged run is painted once.
+//
+// Everything is whole numbers on the 1/16 px grid (no rounding), so face.py makes
+// exactly the same choices. All products stay below 2^31 for canvases up to
+// 1024 px, so the ESP32-S3 can use its fast 32-bit divide.
+// ---------------------------------------------------------------------------
+
+const int STROKE_MAX_PTS = 96;        // longest polyline (the spiral uses 65 points)
+const float STROKE_LIMIT = 512.0f;    // points and half widths are clamped to +-512 px
+
+// Largest m with m * m <= v. sqrtf gets close; the loops make it exact.
+inline int64_t isqrt64(int64_t v) {
+  if (v <= 0) return 0;
+  int64_t m = (int64_t)sqrtf((float)v);
+  while (m * m > v) m--;
+  while ((m + 1) * (m + 1) <= v) m++;
+  return m;
+}
+// The same for v < 2^30 with 32-bit math (used once per row per round end).
+inline int32_t isqrt32(int32_t v) {
+  if (v <= 0) return 0;
+  int32_t m = (int32_t)sqrtf((float)v);
+  while (m * m > v) m--;
+  while ((m + 1) * (m + 1) <= v) m++;
+  return m;
+}
+
+struct Capsule {
+  int32_t ax, ay, bx, by;  // segment end points (1/16 px)
+  int32_t dx, dy, l2;      // B - A and its squared length
+  int32_t m;               // isqrt(h^2 * l2): how far `cross` may go for the straight part
+  int32_t ylo, yhi;        // the capsule only touches row centers in [ylo, yhi]
+};
+
+// Narrow [ulo, uhi] to the whole numbers u with lo <= a * u <= hi.
+// Returns false when nothing is left.
+inline bool narrowLinear(int32_t a, int32_t lo, int32_t hi, int32_t& ulo, int32_t& uhi) {
+  if (a == 0) return lo <= 0 && 0 <= hi && ulo <= uhi;   // holds for every u, or for none
+  if (a < 0) {                                           // a*u in [lo, hi]  <=>  (-a)*u in [-hi, -lo]
+    a = -a;
+    int32_t t = lo;
+    lo = -hi;
+    hi = -t;
   }
-  Pt disc[SEG_DISC];
+  int32_t l = ceilDiv32(lo, a), h = floorDiv32(hi, a);
+  if (l > ulo) ulo = l;
+  if (h < uhi) uhi = h;
+  return ulo <= uhi;
+}
+
+// The x range (1/16 px, inclusive) of points on the row line y = sy that capsule
+// c covers, considering whole-number x only. Returns false if it covers none.
+// A point is covered when its distance to the segment is <= h. That is the union of:
+//   * the two round ends: (x - ax)^2 + (sy - ay)^2 <= h^2  (same for B)
+//   * the straight part: 0 <= dot <= l2 and |cross| <= h * length, where for
+//     u = x - ax:  dot = u*dx + ry*dy  and  cross = u*dy - ry*dx  (ry = sy - ay)
+bool capsuleRow(const Capsule& c, int32_t h, int32_t sy, int32_t& xlo, int32_t& xhi) {
+  bool any = false;
+  for (int e = 0; e < 2; e++) {
+    int32_t ex = e ? c.bx : c.ax;
+    int32_t ry = sy - (e ? c.by : c.ay);
+    if (ry < -h || ry > h) continue;
+    int32_t r = isqrt32(h * h - ry * ry);   // h <= 512 px, so this stays below 2^26
+    if (!any || ex - r < xlo) xlo = ex - r;
+    if (!any || ex + r > xhi) xhi = ex + r;
+    any = true;
+  }
+  if (c.l2 > 0) {
+    int32_t ry = sy - c.ay;
+    int32_t ulo = INT32_MIN, uhi = INT32_MAX;
+    if (narrowLinear(c.dx, -ry * c.dy, c.l2 - ry * c.dy, ulo, uhi) &&
+        narrowLinear(c.dy, ry * c.dx - c.m, ry * c.dx + c.m, ulo, uhi)) {
+      if (!any || c.ax + ulo < xlo) xlo = c.ax + ulo;
+      if (!any || c.ax + uhi > xhi) xhi = c.ax + uhi;
+      any = true;
+    }
+  }
+  return any;
+}
+
+// Thick polyline with round joins and caps (pixel coordinates).
+void strokePolyline(const Canvas& c, const Pt* pts, int n, float width, uint32_t color) {
+  if (n < 1) return;
+  if (n > STROKE_MAX_PTS) n = STROKE_MAX_PTS;
+  const int32_t half = SUB / 2;
+  int32_t h = (int32_t)floorf(clampf(width / 2.0f, 0.0f, STROKE_LIMIT) * SUB + 0.5f);
+  if (h <= 0) return;
+
+  // Snap the points to the 1/16 px grid and build one capsule per segment
+  // (a single point becomes one round dot).
+  int32_t qx[STROKE_MAX_PTS], qy[STROKE_MAX_PTS];
   for (int i = 0; i < n; i++) {
-    discPts(disc, pts[i].x, pts[i].y, hw);
-    fillPolygon(c, disc, SEG_DISC, color);
+    qx[i] = (int32_t)floorf(clampf(pts[i].x, -STROKE_LIMIT, STROKE_LIMIT) * SUB + 0.5f);
+    qy[i] = (int32_t)floorf(clampf(pts[i].y, -STROKE_LIMIT, STROKE_LIMIT) * SUB + 0.5f);
+  }
+  Capsule caps[STROKE_MAX_PTS];
+  int nc = n > 1 ? n - 1 : 1;
+  int32_t ymin = 0, ymax = 0;
+  for (int i = 0; i < nc; i++) {
+    int j = n > 1 ? i + 1 : i;
+    Capsule& k = caps[i];
+    k.ax = qx[i];
+    k.ay = qy[i];
+    k.bx = qx[j];
+    k.by = qy[j];
+    k.dx = k.bx - k.ax;
+    k.dy = k.by - k.ay;
+    k.l2 = k.dx * k.dx + k.dy * k.dy;
+    k.m = (int32_t)isqrt64((int64_t)h * h * k.l2);
+    k.ylo = (k.ay < k.by ? k.ay : k.by) - h;
+    k.yhi = (k.ay > k.by ? k.ay : k.by) + h;
+    if (i == 0 || k.ylo < ymin) ymin = k.ylo;
+    if (i == 0 || k.yhi > ymax) ymax = k.yhi;
+  }
+
+  int y0 = ceilDiv32(ymin - half, SUB);
+  int y1 = floorDiv32(ymax - half, SUB);
+  if (y0 < 0) y0 = 0;
+  if (y1 > c.height - 1) y1 = c.height - 1;
+
+  int16_t runA[STROKE_MAX_PTS], runB[STROKE_MAX_PTS];
+  for (int y = y0; y <= y1; y++) {
+    int32_t sy = y * SUB + half;   // row center
+    int nr = 0;
+    for (int i = 0; i < nc; i++) {
+      const Capsule& k = caps[i];
+      if (sy < k.ylo || sy > k.yhi) continue;
+      int32_t xlo, xhi;
+      if (!capsuleRow(k, h, sy, xlo, xhi)) continue;
+      int32_t a = ceilDiv32(xlo - half, SUB);   // first pixel whose center is inside
+      int32_t b = floorDiv32(xhi - half, SUB);  // last one
+      if (a < 0) a = 0;
+      if (b > c.width - 1) b = c.width - 1;
+      if (a > b) continue;
+      int p = nr++;                             // insertion sort by start
+      while (p > 0 && runA[p - 1] > a) {
+        runA[p] = runA[p - 1];
+        runB[p] = runB[p - 1];
+        p--;
+      }
+      runA[p] = (int16_t)a;
+      runB[p] = (int16_t)b;
+    }
+    // Merge runs that overlap or touch, paint each merged run once.
+    int i = 0;
+    while (i < nr) {
+      int a = runA[i], b = runB[i];
+      for (i++; i < nr && runA[i] <= b + 1; i++)
+        if (runB[i] > b) b = runB[i];
+      c.span(c.ctx, y, a, b, color);
+    }
   }
 }
 
