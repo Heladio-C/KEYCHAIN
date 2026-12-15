@@ -131,6 +131,49 @@ void startAdvertising(NimBLEServer* server) {
   adv->start();
 }
 
+// Runs from loop(), never from a callback: these calls wait for the iPhone's replies.
+bool setupAms() {
+  NimBLEServer* server = NimBLEDevice::getServer();
+  NimBLEClient* client = server->getClient(phoneConnHandle);
+  if (client == nullptr) {
+    Serial.println("Couldn't get a client for this connection.");
+    return false;
+  }
+  Serial.printf("Looking for Apple Media Service (MTU %u)...\n", client->getMTU());
+
+  NimBLERemoteService* ams = client->getService(AMS_SERVICE_UUID);
+  if (ams == nullptr) {
+    Serial.println("Apple Media Service not found.");
+    return false;
+  }
+
+  NimBLERemoteCharacteristic* entityUpdate = ams->getCharacteristic(AMS_ENTITY_UPDATE_UUID);
+  if (entityUpdate == nullptr) {
+    Serial.println("Entity Update characteristic not found.");
+    return false;
+  }
+
+  // Step 1: turn on notifications, and name the function that handles them
+  if (!entityUpdate->subscribe(true, onEntityUpdate)) {
+    Serial.println("Couldn't subscribe.");
+    return false;
+  }
+
+  // Step 2: tell the iPhone what we want, one entity per write
+  const uint8_t trackRequest[]  = {ENTITY_TRACK, TRACK_ARTIST, TRACK_TITLE};
+  const uint8_t playerRequest[] = {ENTITY_PLAYER, PLAYER_NAME, PLAYER_PLAYBACK_INFO};
+  if (!entityUpdate->writeValue(trackRequest, sizeof(trackRequest), true) ||
+      !entityUpdate->writeValue(playerRequest, sizeof(playerRequest), true)) {
+    Serial.println("Couldn't register for updates.");
+    return false;
+  }
+
+  Serial.println("Subscribed to music updates. Play something on your iPhone!");
+  return true;
+}
+
+
+
 //setup 
 void setup() {
   pinMode(LED_PIN, OUTPUT);
@@ -180,6 +223,11 @@ void updateLed() {
 }
 
 void loop() {
+
+  if (amsSetupNeeded) {
+    amsSetupNeeded = false;
+    setupAms();
+  }
   updateLed();
 
   if (Serial.available() > 0) {
