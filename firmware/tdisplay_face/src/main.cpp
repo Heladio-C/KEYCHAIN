@@ -8,6 +8,7 @@
 // Buttons: KEY (GPIO14)  press = next screen (Face -> Clock -> Weather -> Now Playing)
 //                        hold  = Settings (KEY = next row, BOOT = change, hold KEY = save)
 //          BOOT (GPIO0)  press = pet / refresh / play-pause, depending on the screen
+//                        double-tap on the Face = next retro theme (themes.cpp)
 // After 30 s without a button press it shows the still BUDDY-OS screen; any
 // button wakes it. Type `help` in the serial monitor (115200) for the commands.
 //
@@ -36,7 +37,9 @@
 #include "buttons.h"
 #include "gfx.h"
 #include "keychain.h"
+#include "themes.h"
 #include "timeutil.h"
+#include "vibes.h"
 
 // ---------------------------------------------------------------------------
 // Settings. The boot test pattern tells you whether to change the first three.
@@ -221,6 +224,16 @@ static bool startDisplay() {
   }
   Serial.printf("Frame buffer: %u bytes in %s\n", (unsigned)bytes, where);
   gfx::begin(frame, W, H, SWAP_RED_BLUE);   // the drawing code paints into this buffer
+
+  // 6. A second frame-sized buffer where the retro themes keep the parts of
+  //    their picture that never change (themes.cpp). It's only copied once per
+  //    frame, so the slower PSRAM (8 MB on this board) is fine for it.
+  uint16_t* cache = static_cast<uint16_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
+  if (cache) {
+    gfx::setCache(cache);
+  } else {
+    Serial.println("No PSRAM for the theme cache: retro themes will redraw everything (slower).");
+  }
   return true;
 }
 
@@ -279,6 +292,7 @@ static void applyPower() {
 static Settings loadSettings() {
   Settings s;   // the defaults from keychain.h
   prefs.begin("keychain", false);   // "keychain" = our folder of values; false = read/write
+  s.theme = prefs.getUChar("theme", s.theme);
   s.alwaysOn = prefs.getUChar("aon", s.alwaysOn);
   s.sleepAfter = prefs.getUChar("sleep", s.sleepAfter);
   s.brightness = prefs.getUChar("bright", s.brightness);
@@ -286,6 +300,7 @@ static Settings loadSettings() {
   s.celsius = prefs.getBool("degC", s.celsius);
   prefs.end();
   Settings defaults;   // guard against values from an older firmware that are out of range
+  if (s.theme >= THEME_COUNT) s.theme = defaults.theme;
   if (s.alwaysOn >= AON_COUNT) s.alwaysOn = defaults.alwaysOn;
   if (s.sleepAfter >= SLEEP_COUNT) s.sleepAfter = defaults.sleepAfter;
   if (s.brightness >= BRIGHTNESS_COUNT) s.brightness = defaults.brightness;
@@ -294,6 +309,7 @@ static Settings loadSettings() {
 
 static void saveSettings(const Settings& s) {
   prefs.begin("keychain", false);
+  prefs.putUChar("theme", s.theme);
   prefs.putUChar("aon", s.alwaysOn);
   prefs.putUChar("sleep", s.sleepAfter);
   prefs.putUChar("bright", s.brightness);
@@ -306,7 +322,8 @@ static void saveSettings(const Settings& s) {
 static void printSettings() {
   const Settings& s = app.settings();
   static const char* const AON[] = {"off", "on (BUDDY-OS)", "smart"};
-  Serial.printf("settings: always-on %s, sleep after %u s, brightness %u/255, %s clock, %s\n", AON[s.alwaysOn],
+  Serial.printf("settings: theme %s, always-on %s, sleep after %u s, brightness %u/255, %s clock, %s\n",
+                themeName(s.theme), AON[s.alwaysOn],
                 SLEEP_SECONDS[s.sleepAfter], BRIGHTNESS_LEVELS[s.brightness], s.clock24 ? "24-hour" : "12-hour",
                 s.celsius ? "Celsius" : "Fahrenheit");
 }
@@ -436,11 +453,13 @@ static uint8_t lineLen = 0;
 
 static const char* HELP =
     "screens:   screen face|clock|weather|music|settings, sleep, wake, status\n"
+    "themes:    theme modern|buddyos|gameboy|nixie|vfd|flip|led|lcd|synthwave|next\n"
     "buttons:   press boot|key [double|hold]\n"
     "time:      set_time 21:41 [2026-12-15]\n"
     "weather:   set_weather 72 clear [75 58]   (temps in F, or 22c; kinds: clear partly cloudy fog\n"
     "                                           drizzle rain snow storm)\n"
     "music:     set_song Title | Artist | App, set_play 1|0, set_progress 83 213, clear_song\n"
+    "vibes:     vibe chill|electronic|hiphop|classic|rock|pop|retro|anime|none|next, vibes\n"
     "phone:     phone 1|0   (Bluetooth icon)\n"
     "face:      set_mood <name>|auto, play_clip <name>, look_at <x> <y>, list, demo\n"
     "chip:      stats, bench";
@@ -468,7 +487,10 @@ static void printStatus(uint32_t now) {
   const WeatherData& w = app.weather();
   if (w.valid) Serial.printf("weather: %.1f C, %s\n", w.tempC, weatherName(w.kind));
   const MusicData& m = app.music();
-  if (m.valid) Serial.printf("music: %s \"%s\" by %s (%s)\n", m.playing ? "playing" : "paused", m.title, m.artist, m.app);
+  if (m.valid) {
+    Serial.printf("music: %s \"%s\" by %s (%s), vibe %s\n", m.playing ? "playing" : "paused", m.title, m.artist, m.app,
+                  vibeInfo(m.vibe).id);
+  }
   printSettings();
 }
 
@@ -570,6 +592,28 @@ static void handleCommand(char* cmd, uint32_t now) {
     }
     app.showScreen((Screen)s, now);
     Serial.println("ok");
+  } else if (!strcmp(verb, "theme") && a) {
+    int t = !strcmp(a, "next") ? (app.settings().theme + 1) % THEME_COUNT : findTheme(a);
+    if (t < 0) {
+      Serial.println("themes: modern buddyos gameboy nixie vfd flip led lcd synthwave next");
+      return;
+    }
+    app.showScreen(SCREEN_FACE, now);
+    app.setTheme((uint8_t)t, now);
+    Serial.printf("theme: %s\n", themeName((uint8_t)t));
+  } else if (!strcmp(verb, "vibe") && a) {
+    int vb = !strcmp(a, "next") ? (app.music().vibe + 1) % VIBE_COUNT : findVibe(a);
+    if (vb < 0) {
+      Serial.println("vibes: chill electronic hiphop classic rock pop retro anime none next");
+      return;
+    }
+    app.showScreen(SCREEN_MUSIC, now);
+    app.setVibe((uint8_t)vb, now);
+    Serial.printf("vibe: %s (%s)\n", vibeInfo((uint8_t)vb).id, vibeInfo((uint8_t)vb).label);
+  } else if (!strcmp(verb, "vibes")) {
+    for (int i = 0; i < VIBE_COUNT; i++)
+      Serial.printf("  %-10s %-12s skin: %-10s %3u bpm\n", vibeInfo(i).id, vibeInfo(i).label,
+                    themeName(vibeInfo(i).theme), vibeInfo(i).bpm);
   } else if (!strcmp(verb, "sleep")) {
     app.sleepNow(now);
   } else if (!strcmp(verb, "wake")) {

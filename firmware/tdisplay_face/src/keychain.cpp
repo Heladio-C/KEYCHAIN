@@ -41,7 +41,7 @@ static const uint32_t LOVE_MS = 2500;          // Face: love eyes after a long p
 static const uint32_t TOAST_MS = 1400;         // little message at the bottom
 static const uint8_t IDLE_BACKLIGHT = 40;      // BUDDY-OS screen brightness (out of 255)
 static const int SMART_ON_HOUR = 7, SMART_OFF_HOUR = 23;   // Smart: BUDDY-OS between these hours
-static const uint8_t SETTINGS_ROWS = 5;
+static const uint8_t SETTINGS_ROWS = 6;
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -60,9 +60,9 @@ void Keychain::begin(const Settings& settings, uint32_t now) {
 // ---------------------------------------------------------------------------
 
 bool Keychain::wantsDoublePress(ButtonId b) const {
-  // Only Now Playing uses a double-press (next song). Everywhere else a tap
-  // should react at once instead of waiting to see if a second tap follows.
-  return b == BUTTON_ACTION && screen_ == SCREEN_MUSIC && power_ == POWER_AWAKE;
+  // Double-taps: next song on Now Playing, next theme on the Face. Everywhere
+  // else a tap should react at once instead of waiting for a possible 2nd tap.
+  return b == BUTTON_ACTION && (screen_ == SCREEN_MUSIC || screen_ == SCREEN_FACE) && power_ == POWER_AWAKE;
 }
 
 void Keychain::onButton(ButtonId b, ButtonEvent e, uint32_t now) {
@@ -74,6 +74,10 @@ void Keychain::onButton(ButtonId b, ButtonEvent e, uint32_t now) {
     if (power_ != POWER_AWAKE) {   // asleep: this press only wakes it up
       wakeUp(now);
       swallow_[b] = true;          // ignore the PRESS/HOLD this same press turns into
+    } else if (b == BUTTON_ACTION && screen_ == SCREEN_FACE) {
+      // On the Face, the pet reacts the moment you touch it. (Its PRESS comes
+      // ~0.3 s later, after the wait for a possible double-tap.)
+      player_.play(bf::CLIP_PET, now);
     }
     return;
   }
@@ -98,13 +102,16 @@ void Keychain::onButton(ButtonId b, ButtonEvent e, uint32_t now) {
 // What BOOT does depends on the screen.
 void Keychain::actionButton(ButtonEvent e, uint32_t now) {
   switch (screen_) {
-    case SCREEN_FACE:
-    case SCREEN_CLOCK:
-      if (e == ButtonEvent::PRESS) player_.play(bf::CLIP_PET, now);
-      if (e == ButtonEvent::HOLD && screen_ == SCREEN_FACE) {
+    case SCREEN_FACE:   // (the pet itself happens on DOWN, see onButton)
+      if (e == ButtonEvent::DOUBLE) setTheme((uint8_t)((settings_.theme + 1) % THEME_COUNT), now);
+      if (e == ButtonEvent::HOLD) {
         overrideMood_ = bf::POSE_LOVE;   // a long pet: love eyes for a moment
         overrideUntil_ = now + LOVE_MS;
       }
+      break;
+
+    case SCREEN_CLOCK:
+      if (e == ButtonEvent::PRESS) player_.play(bf::CLIP_PET, now);
       break;
 
     case SCREEN_WEATHER:
@@ -143,11 +150,12 @@ void Keychain::settingsButton(ButtonId b, ButtonEvent e, uint32_t now) {
   }
   if (e != ButtonEvent::PRESS) return;
   switch (settingsRow_) {
-    case 0: settings_.alwaysOn = (uint8_t)((settings_.alwaysOn + 1) % AON_COUNT); break;
-    case 1: settings_.sleepAfter = (uint8_t)((settings_.sleepAfter + 1) % SLEEP_COUNT); break;
-    case 2: settings_.brightness = (uint8_t)((settings_.brightness + 1) % BRIGHTNESS_COUNT); break;
-    case 3: settings_.clock24 = !settings_.clock24; break;
-    case 4: settings_.celsius = !settings_.celsius; break;
+    case 0: settings_.theme = (uint8_t)((settings_.theme + 1) % THEME_COUNT); break;
+    case 1: settings_.alwaysOn = (uint8_t)((settings_.alwaysOn + 1) % AON_COUNT); break;
+    case 2: settings_.sleepAfter = (uint8_t)((settings_.sleepAfter + 1) % SLEEP_COUNT); break;
+    case 3: settings_.brightness = (uint8_t)((settings_.brightness + 1) % BRIGHTNESS_COUNT); break;
+    case 4: settings_.clock24 = !settings_.clock24; break;
+    case 5: settings_.celsius = !settings_.celsius; break;
   }
   settingsDirty_ = true;
 }
@@ -176,7 +184,9 @@ void Keychain::goToScreen(Screen s, uint32_t now) {
   screenSince_ = now;
   if (s == SCREEN_WEATHER) introUntil_ = now + INTRO_MS;
   // The small face on the info screens glances toward the text on its left.
-  if (s == SCREEN_FACE || s == SCREEN_SETTINGS) player_.lookAt(0, 0, now);
+  // The player skins put the pet in the middle, so there it looks straight ahead.
+  bool skinned = s == SCREEN_MUSIC && music_.vibe != VIBE_UNKNOWN;
+  if (s == SCREEN_FACE || s == SCREEN_SETTINGS || skinned) player_.lookAt(0, 0, now);
   else player_.lookAt(-0.6f, 0.15f, now);
 }
 
@@ -333,6 +343,17 @@ void Keychain::clearSong(uint32_t now) {
   music_ = MusicData();
 }
 
+void Keychain::setVibe(uint8_t vibe, uint32_t now) {
+  if (vibe >= VIBE_COUNT || vibe == music_.vibe) return;
+  prevVibe_ = music_.vibe;   // the old skin slides away while the new one comes in
+  vibeChangedAt_ = now;
+  music_.vibe = vibe;
+  if (screen_ == SCREEN_MUSIC) {   // eyes forward on a skin, toward the text on the plain player
+    if (vibe == VIBE_UNKNOWN) player_.lookAt(-0.6f, 0.15f, now);
+    else player_.lookAt(0, 0, now);
+  }
+}
+
 void Keychain::setPhoneConnected(bool connected, uint32_t now) {
   (void)now;
   phoneConnected_ = connected;
@@ -354,6 +375,12 @@ void Keychain::setManualMood(int poseId, uint32_t now) {
   lastActivity_ = now;
 }
 
+void Keychain::setTheme(uint8_t theme, uint32_t now) {
+  settings_.theme = theme % THEME_COUNT;
+  settingsToSave_ = true;   // a single value, rarely changed: save it straight away
+  toast(themeName(settings_.theme), now);
+}
+
 void Keychain::playClip(uint8_t clipId, uint32_t now) {
   lastActivity_ = now;
   player_.play(clipId, now);
@@ -367,6 +394,22 @@ void Keychain::lookAt(float x, float y, uint32_t now) { player_.lookAt(x, y, now
 
 uint8_t Keychain::baseMood() const {
   return music_.valid && music_.playing ? bf::POSE_NOW_PLAYING : bf::POSE_NEUTRAL;
+}
+
+// How happy the pet is, 0..10, for the HP bar (Game Boy) and MOOD bars (LCD).
+// A stand-in that just reads the current mood; the pet brain (step 5) will keep
+// a real happiness value that pets, attention and music move up and down.
+uint8_t Keychain::petHp() const {
+  switch (faceMood()) {
+    case bf::POSE_LOVE: return 10;
+    case bf::POSE_HAPPY: case bf::POSE_EXCITED: case bf::POSE_LAUGHING: case bf::POSE_PLAYFUL: return 9;
+    case bf::POSE_NOW_PLAYING: return 8;
+    case bf::POSE_SLEEPY: case bf::POSE_CONFUSED: return 5;
+    case bf::POSE_BORED: case bf::POSE_LONELY: return 4;
+    case bf::POSE_SAD: case bf::POSE_GRUMPY: case bf::POSE_ANNOYED: return 3;
+    case bf::POSE_HUNGRY: case bf::POSE_QUEASY: case bf::POSE_DIZZY: return 2;
+    default: return 7;
+  }
 }
 
 uint8_t Keychain::faceMood() const {

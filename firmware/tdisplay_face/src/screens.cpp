@@ -10,6 +10,7 @@
 
 #include "gfx.h"
 #include "keychain.h"
+#include "player.h"
 #include "timeutil.h"
 
 // Colors (0xRRGGBB). BG is the renderer's own background, so faces blend in.
@@ -128,8 +129,64 @@ void Keychain::draw(uint32_t now) {
 // Face: the pet, full size (exactly the design sheets)
 // ---------------------------------------------------------------------------
 
-void Keychain::drawFace(const bf::Pose& pose, uint32_t now) {
-  bf::drawPose(gfx::faceCanvas(BG), bf::DESK, pose, now);
+// Everything the themes and player skins can show, for one frame.
+ThemeView Keychain::makeView(const bf::Pose& pose, uint32_t now) const {
+  ThemeView v;
+  v.pose = pose;
+  v.mood = faceMood();
+  v.now = now;
+  v.local = localNow(now);
+  v.dateKnown = clock_.dateKnown;
+  v.clock24 = settings_.clock24;
+  v.celsius = settings_.celsius;
+  v.weatherValid = weather_.valid;
+  v.tempC = weather_.tempC;
+  v.weatherKind = weather_.kind;
+  v.musicValid = music_.valid;
+  v.playing = music_.playing;
+  v.title = music_.title;
+  v.artist = music_.artist;
+  v.phoneConnected = phoneConnected_;
+  v.hp = petHp();
+  v.level = 1;   // the pet brain (step 5) will level it up
+  // Synthwave's corner label: the song's vibe while music plays.
+  if (music_.valid && music_.playing) v.label = vibeInfo(music_.vibe).label;
+  else v.label = bf::poseName(v.mood);
+  v.app = music_.app;
+  v.positionS = songPosition(now);
+  v.durationS = music_.durationS;
+  v.titleSinceMs = music_.titleSinceMs;
+  return v;
+}
+
+// The Face screen: the chosen theme paints the frame.
+void Keychain::drawFace(const bf::Pose& pose, uint32_t now) { drawTheme(settings_.theme, makeView(pose, now)); }
+
+// One player skin: the vibe's look, or the plain player when there's no vibe
+// (or no song at all).
+void Keychain::drawPlayer(uint8_t vibe, const bf::Pose& pose, uint32_t now) {
+  if (vibe == VIBE_UNKNOWN || !music_.valid) drawModernPlayer(pose, now);
+  else drawPlayerSkin(vibe, makeView(pose, now));
+}
+
+// Now Playing. When the vibe changes, the new skin wipes in from the left over
+// 0.6 s: draw the old skin, then the new one clipped to the part of the screen
+// it has reached so far, then a bright line at the edge.
+void Keychain::drawMusic(const bf::Pose& pose, uint32_t now) {
+  const uint32_t WIPE_MS = 600;
+  uint32_t since = now - vibeChangedAt_;
+  if (prevVibe_ == music_.vibe || since >= WIPE_MS) {
+    drawPlayer(music_.vibe, pose, now);
+    return;
+  }
+  float t = bf::ease(bf::EASE_INOUT, (float)since / WIPE_MS);
+  int edge = (int)(320 * t);
+  drawPlayer(prevVibe_, pose, now);
+  gfx::pushClip(0, 0, edge, 170);
+  drawPlayer(music_.vibe, pose, now);
+  gfx::popClip();
+  gfx::blendRect(edge - 6, 0, 6, 170, 0xFFFFFF, 40);
+  gfx::fillRect(edge - 2, 0, 2, 170, 0xFFFFFF);
 }
 
 // ---------------------------------------------------------------------------
@@ -217,8 +274,10 @@ void Keychain::drawWeather(const bf::Pose& pose, uint32_t now) {
 // Now Playing: app, scrolling title, artist, progress; the face bobs along
 // ---------------------------------------------------------------------------
 
-void Keychain::drawMusic(const bf::Pose& pose, uint32_t now) {
+// The plain player, used until the song has a vibe.
+void Keychain::drawModernPlayer(const bf::Pose& pose, uint32_t now) {
   const int X = 16, W = 202;   // text area; the face sits to the right of it
+  gfx::clear(BG);
   uint32_t accent = pose.color;
   drawMiniFace(pose, 268, 84, 0.34f, now);
   drawBluetooth(phoneConnected_);
@@ -237,7 +296,7 @@ void Keychain::drawMusic(const bf::Pose& pose, uint32_t now) {
   // copy has taken its place, repeat. The clip keeps it out of the face's area.
   const char* title = music_.title[0] ? music_.title : "Unknown song";
   int tw = gfx::textWidth(FONT_MEDIUM, title);
-  gfx::setClip(X, 44, W, 32);
+  gfx::pushClip(X, 44, W, 32);
   if (tw <= W) {
     gfx::drawText(FONT_MEDIUM, X, 68, title, TEXT);
   } else {
@@ -250,7 +309,7 @@ void Keychain::drawMusic(const bf::Pose& pose, uint32_t now) {
     gfx::drawText(FONT_MEDIUM, X - shift, 68, title, TEXT);
     gfx::drawText(FONT_MEDIUM, X - shift + tw + GAP, 68, title, TEXT);
   }
-  gfx::resetClip();
+  gfx::popClip();
 
   if (music_.artist[0]) gfx::drawTextFit(FONT_SMALL, X, 93, W, music_.artist, TEXT2);
 
@@ -278,21 +337,22 @@ void Keychain::drawSettings(const bf::Pose& pose, uint32_t now) {
   static const char* const AON[] = {"Off", "On", "Smart"};
   static const char* const SLEEP[] = {"15 s", "30 s", "1 min", "5 min"};
   static const char* const BRIGHT[] = {"Low", "Medium", "High"};
-  const char* labels[] = {"Always-on screen", "Sleep after", "Brightness", "Clock", "Temperature"};
-  const char* values[] = {AON[settings_.alwaysOn], SLEEP[settings_.sleepAfter], BRIGHT[settings_.brightness],
-                          settings_.clock24 ? "24-hour" : "12-hour", settings_.celsius ? "\xC2\xB0" "C" : "\xC2\xB0" "F"};
+  const char* labels[] = {"Face theme", "Always-on screen", "Sleep after", "Brightness", "Clock", "Temperature"};
+  const char* values[] = {themeName(settings_.theme), AON[settings_.alwaysOn], SLEEP[settings_.sleepAfter],
+                          BRIGHT[settings_.brightness], settings_.clock24 ? "24-hour" : "12-hour",
+                          settings_.celsius ? "\xC2\xB0" "C" : "\xC2\xB0" "F"};
   uint32_t accent = pose.color;
 
-  gfx::drawText(FONT_MEDIUM, 16, 30, "Settings", TEXT);
-  for (int i = 0; i < 5; i++) {
-    int top = 42 + i * 21;
+  gfx::drawText(FONT_MEDIUM, 16, 26, "Settings", TEXT);
+  for (int i = 0; i < 6; i++) {
+    int top = 34 + i * 20;
     bool selected = i == settingsRow_;
     if (selected) {
-      gfx::fillRoundRect(8, top, 304, 20, 6, PILL);
-      gfx::fillRoundRect(10, top + 4, 3, 12, 1, accent);
+      gfx::fillRoundRect(8, top, 304, 19, 6, PILL);
+      gfx::fillRoundRect(10, top + 4, 3, 11, 1, accent);
     }
-    gfx::drawText(FONT_SMALL, 20, top + 15, labels[i], selected ? TEXT : TEXT2);
-    gfx::drawTextRight(FONT_SMALL, 302, top + 15, values[i], selected ? accent : TEXT2);
+    gfx::drawText(FONT_SMALL, 20, top + 14, labels[i], selected ? TEXT : TEXT2);
+    gfx::drawTextRight(FONT_SMALL, 302, top + 14, values[i], selected ? accent : TEXT2);
   }
   gfx::drawTextCentered(FONT_SMALL, 160, 164, "KEY next \xC2\xB7 BOOT change \xC2\xB7 hold KEY save", TEXT3);
 }

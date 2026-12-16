@@ -11,7 +11,8 @@
 // Controls (two buttons):
 //   KEY  (GPIO14)  press = next screen          hold = Settings (hold again = save + leave)
 //   BOOT (GPIO0)   press = this screen's action:
-//                    Face, Clock  -> pet the buddy   (Face: hold = love eyes)
+//                    Face, Clock  -> pet the buddy   (Face: hold = love eyes,
+//                                                     double-tap = next theme)
 //                    Weather      -> refresh
 //                    Now Playing  -> play/pause, double = next song, hold = previous song
 //   In Settings:   KEY press = next row, BOOT press = change the value
@@ -23,6 +24,8 @@
 
 #include "buddy_face.h"
 #include "buttons.h"
+#include "themes.h"
+#include "vibes.h"
 
 // ---------------------------------------------------------------------------
 // What the keychain knows about the world. Step 1: typed in over Serial.
@@ -59,6 +62,7 @@ struct MusicData {
   float elapsedS = 0;           // position at elapsedAtMs
   uint32_t elapsedAtMs = 0;
   uint32_t titleSinceMs = 0;    // when the title changed (restarts the scrolling)
+  uint8_t vibe = VIBE_UNKNOWN;  // which kind of music (vibes.h): picks the player's skin
 };
 
 // ---------------------------------------------------------------------------
@@ -72,6 +76,7 @@ static const uint8_t BRIGHTNESS_LEVELS[] = {50, 130, 255};   // backlight PWM du
 static const uint8_t BRIGHTNESS_COUNT = 3;
 
 struct Settings {
+  uint8_t theme = THEME_MODERN; // the Face screen's look (themes.h)
   uint8_t alwaysOn = AON_ON;    // On = BUDDY-OS screen when idle, Off = screen off, Smart = BUDDY-OS 7:00-23:00
   uint8_t sleepAfter = 1;       // index into SLEEP_SECONDS (30 s)
   uint8_t brightness = 2;       // index into BRIGHTNESS_LEVELS (High)
@@ -114,16 +119,21 @@ class Keychain {
   void setPlaying(bool playing, uint32_t now);
   void setProgress(float elapsedS, float durationS, uint32_t now);
   void clearSong(uint32_t now);
+  // The song's vibe. Lesson 1: set by hand (Serial `vibe retro`).
+  // Later lessons: set by the on-device model when a new song starts.
+  void setVibe(uint8_t vibe, uint32_t now);
   void setPhoneConnected(bool connected, uint32_t now);
 
   // --- manual control (Serial commands) ---
   void showScreen(Screen s, uint32_t now);
   void setManualMood(int poseId, uint32_t now);   // -1 = back to automatic
+  void setTheme(uint8_t theme, uint32_t now);     // saved to flash right away
   void playClip(uint8_t clipId, uint32_t now);
   void lookAt(float x, float y, uint32_t now);
   void sleepNow(uint32_t now);
   void wakeUp(uint32_t now);
   void keepAwake(uint32_t now);   // counts as activity, like a button press
+  void setSettingsForTest(const Settings& s) { settings_ = s; }   // desktop test only
 
   // --- every loop ---
   void tick(uint32_t now);        // timers: going idle, Smart mode, pet reactions
@@ -158,12 +168,16 @@ class Keychain {
   uint8_t moodForScreen(uint32_t now) const;
   float songPosition(uint32_t now) const;
   uint32_t idleSignature(uint32_t now) const;
+  uint8_t petHp() const;
 
   // screens.cpp (one function per screen)
   void drawFace(const bf::Pose& pose, uint32_t now);
   void drawClock(const bf::Pose& pose, uint32_t now);
   void drawWeather(const bf::Pose& pose, uint32_t now);
-  void drawMusic(const bf::Pose& pose, uint32_t now);
+  void drawMusic(const bf::Pose& pose, uint32_t now);         // picks the skin, runs the wipe
+  void drawModernPlayer(const bf::Pose& pose, uint32_t now);  // the plain player (no vibe yet)
+  void drawPlayer(uint8_t vibe, const bf::Pose& pose, uint32_t now);
+  ThemeView makeView(const bf::Pose& pose, uint32_t now) const;
   void drawSettings(const bf::Pose& pose, uint32_t now);
   void drawIdleScreen(uint32_t now);
   void drawMiniFace(const bf::Pose& pose, int cx, int cy, float scale, uint32_t now);
@@ -194,6 +208,9 @@ class Keychain {
   uint32_t lastFrame_ = 0;
   bool idleDrawn_ = false;
   uint32_t idleSig_ = 0;
+
+  uint8_t prevVibe_ = VIBE_UNKNOWN;   // the skin being wiped away
+  uint32_t vibeChangedAt_ = 0;
 
   char toast_[32] = "";
   uint32_t toastUntil_ = 0;
