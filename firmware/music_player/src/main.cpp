@@ -113,7 +113,21 @@ public:
     //   connInfo: facts about this connection (the phone's address, ...)
     void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
         Serial.printf("Connected to %s\n", connInfo.getAddress().toString().c_str());
+        NimBLEDevice::startSecurity(connInfo.getConnHandle());
     }
+        // Runs after every encryption attempt: the first pairing, and every time a
+    // bonded phone comes back and the link is encrypted with the saved keys.
+    //   connInfo: this connection; now it also says whether it's encrypted and bonded
+    void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+        if (connInfo.isEncrypted()) {
+            Serial.printf("Paired! encrypted=yes bonded=%s, phone's identity address %s\n",
+                          connInfo.isBonded() ? "yes" : "no",
+                          connInfo.getIdAddress().toString().c_str());
+        } else {
+            Serial.println("Pairing failed.");
+        }
+    }
+
 
     // The connection ended.
     //   reason: why. NimBLE adds 0x200 to the Bluetooth error code:
@@ -170,6 +184,13 @@ void setupBluetooth() {
         return;
     }
 
+    // How we pair: bonding on (save the keys), no MITM protection (that needs a
+    // passkey, so a screen or keypad), LE Secure Connections on.
+    NimBLEDevice::setSecurityAuth(true, false, true);
+    // We can't show or type a passkey (yet), so iOS will use "Just Works" pairing.
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+
+
     NimBLEServer* server = NimBLEDevice::createServer();
     server -> setCallbacks(&phoneCallbacks, false);
     server -> advertiseOnDisconnect(true);
@@ -178,6 +199,28 @@ void setupBluetooth() {
         Serial.printf("Advertising as \"%s\", address %s\n", DEVICE_NAME, NimBLEDevice::getAddress().toString().c_str());
     } else {
         Serial.println("Could not start adversiting for some werid reason");
+    }
+    Serial.printf("Saved pairings: %d\n", NimBLEDevice::getNumBonds());
+    Serial.println("Type C (capital) in the monitor to clear saved pairings.");
+
+
+}
+
+// Checks for a command typed in the serial monitor. Call it from loop().
+//   C (capital): delete every saved pairing
+void handleSerialCommand() {
+    if (Serial.available() == 0) {
+        return;                 // nothing typed
+    }
+    int c = Serial.read();      // the next typed byte
+    if (c == 'C') {
+        if (NimBLEDevice::deleteAllBonds()) {
+            Serial.println("Cleared all saved pairings.");
+        } else {
+            Serial.println("Couldn't clear the saved pairings.");
+        }
+        Serial.printf("Saved pairings: %d\n", NimBLEDevice::getNumBonds());
+        Serial.println("Now forget it on the iPhone too: Settings > Bluetooth > (i) > Forget This Device.");
     }
 }
 
@@ -203,7 +246,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Keychain buddy: music player== ");
-    Serial.println("Lesson 1.2 bluetooth adversiting");
+    Serial.println("Lesson 1.2 pairing and bonding");
     printBoardInfo();
 
     setupButton(bootButton);
