@@ -15,15 +15,7 @@ static const uint32_t DEBOUNCE_MS = 25;
 //how long setup() shoud wait for serial monitor before carrying on w/o it 
 static const uint32_t SERIAL_WAIT_MS = 3000;
 
-static const char* DEVICE_NAME = "Keychain Buddy 2";
 
-
-//ams (apple media servcie)
-static NimBLEUUID AMS_SERVICE_UUID("89D3502B-0F36-433A-8EF4-C502AD55F8DC");
-
-//advertisement each fied in the packet is length type data 
-static const uint8_t ADV_FLAGS = 0x06;            // 0x02 discoverable + 0x04 BLE only (no classic Bluetooth)
-static const uint8_t AD_TYPE_SOLICIT_128 = 0x15;
 
 
 enum class ButtonEvent : uint8_t {
