@@ -15,6 +15,8 @@ static const uint32_t DEBOUNCE_MS = 25;
 //how long setup() shoud wait for serial monitor before carrying on w/o it 
 static const uint32_t SERIAL_WAIT_MS = 3000;
 
+static const uint32_t NOW_PLAYING_SETTLE_MS = 150;
+
 
 enum class ButtonEvent : uint8_t {
     None, 
@@ -104,6 +106,43 @@ void handleSerialCommand() {
 }
 
 
+
+// Prints the song info as a small block.
+//   np:    a copy from getNowPlaying()
+//   nowMs: millis() now, to show how old the elapsed time is
+void printNowPlaying(const NowPlaying& np, uint32_t nowMs) {
+    Serial.printf("--- now playing (change #%lu) ---\n", (unsigned long)np.version);
+    if (np.app[0] == '\0' && np.title[0] == '\0') {
+        Serial.println("Nothing (no phone, or no music app yet)");
+        return;
+    }
+    Serial.printf("App:    %s\n", np.app);
+    Serial.printf("State:  %s (rate %.2f)\n", playbackStateName(np.state), np.rate);
+    Serial.printf("Title:  %s\n", np.title);
+    Serial.printf("Artist: %s\n", np.artist);
+    Serial.printf("Album:  %s\n", np.album);
+    Serial.printf("Time:   %.1f of %.1f s (elapsed sent %lu ms ago)\n",
+                  np.elapsedSec, np.durationSec,
+                  (unsigned long)(nowMs - np.elapsedReceivedMs));
+}
+
+// Prints the song info after it changed and then stayed the same for
+// NOW_PLAYING_SETTLE_MS (one song change arrives as several separate updates).
+void printNowPlayingIfChanged() {
+    static uint32_t printedVersion = 0;     // static: keeps its value between calls
+
+    NowPlaying np = getNowPlaying();
+    uint32_t nowMs = millis();              // read after the copy, so it's never older than np's times
+    if (np.version == printedVersion) {
+        return;                             // nothing new
+    }
+    if (nowMs - np.lastChangeMs < NOW_PLAYING_SETTLE_MS) {
+        return;                             // updates still arriving; wait for the rest
+    }
+    printedVersion = np.version;
+    printNowPlaying(np, nowMs);
+}
+
 //setup and loop 
 
 void setup() {
@@ -118,7 +157,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Keychain buddy: music player== ");
-    Serial.println("Lesson 1.3 phone link in it's own file (modularization)");
+    Serial.println("Lesson 1.4 display bluetooth connection on lilygo");
     printBoardInfo();
 
     setupButton(bootButton);
@@ -142,5 +181,7 @@ void loop() {
     printButtonEvent(keyButton, keyEvent, nowMs);
 
     handleSerialCommand();
+    updatePhoneLink();
+    printNowPlayingIfChanged();
     delay(1);
 }

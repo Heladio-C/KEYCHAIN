@@ -2,11 +2,53 @@
 //
 
 #pragma once
+#include <stddef.h>
+#include <stdint.h> 
+
 
 // Starts Bluetooth: pairing rules, the server, and advertising. Prints what it
 // did, including how many phones are saved. Call once, from setup().
 void setupPhoneLink();
 
+
+//setting up AMS after pairing, call it from loop() every time
+void updatePhoneLink();
+
 // Deletes every saved pairing (bond) and prints how many are left (0).
 // The iPhone keeps its copy, so forget the board on the iPhone too.
 void clearPhonePairings();
+
+static const size_t NOW_PLAYING_TEXT_SIZE = 128;
+
+enum class PlaybackState : uint8_t {
+    Paused         = 0,
+    Playing        = 1,
+    Rewinding      = 2,
+    FastForwarding = 3,
+    Unknown        = 255,   // nothing received yet, or no music app
+};
+
+//what playing on the iphone as AMS reports it 
+
+struct NowPlaying{
+    char app[NOW_PLAYING_TEXT_SIZE] = "";   // e.g. "Spotify"
+    char title[NOW_PLAYING_TEXT_SIZE] = "";
+    char artist[NOW_PLAYING_TEXT_SIZE] = "";
+    char album[NOW_PLAYING_TEXT_SIZE] = "";
+
+    PlaybackState state = PlaybackState::Unknown;
+
+    float rate = 0.0f;
+    float durationSec = 0.0f;
+    float elapsedSec = 0.0f;
+    uint32_t elapsedReceivedMs = 0;
+    uint32_t version = 0;
+    uint32_t lastChangeMs = 0;
+
+};
+
+//return copy of lastest song info
+NowPlaying getNowPlaying();
+
+//return a short name for a playback state 
+const char* playbackStateName(PlaybackState state);
