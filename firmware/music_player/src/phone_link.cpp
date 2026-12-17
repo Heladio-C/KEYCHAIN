@@ -72,7 +72,9 @@ public:
     //   connInfo: facts about this connection (the phone's address, ...)
     void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
         Serial.printf("Connected to %s\n", connInfo.getAddress().toString().c_str());
-        NimBLEDevice::startSecurity(connInfo.getConnHandle());
+        if (!connInfo.isEncrypted()) {
+            NimBLEDevice::startSecurity(connInfo.getConnHandle());
+        }
     }
         // Runs after every encryption attempt: the first pairing, and every time a
     // bonded phone comes back and the link is encrypted with the saved keys.

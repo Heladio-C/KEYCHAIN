@@ -15,7 +15,7 @@ static const uint32_t DEBOUNCE_MS = 25;
 //how long setup() shoud wait for serial monitor before carrying on w/o it 
 static const uint32_t SERIAL_WAIT_MS = 3000;
 
-static const uint32_t NOW_PLAYING_SETTLE_MS = 150;
+static const uint32_t NOW_PLAYING_SETTLE_MS = 800;
 
 
 enum class ButtonEvent : uint8_t {
@@ -157,7 +157,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Keychain buddy: music player== ");
-    Serial.println("Lesson 1.4 display bluetooth connection on lilygo");
+    Serial.println("Lesson 1.3 display bluetooth connection on lilygo");
     printBoardInfo();
 
     setupButton(bootButton);
