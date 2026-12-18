@@ -17,6 +17,7 @@ void updatePhoneLink();
 // Deletes every saved pairing (bond) and prints how many are left (0).
 // The iPhone keeps its copy, so forget the board on the iPhone too.
 void clearPhonePairings();
+void printPhoneLinkStatus();
 
 static const size_t NOW_PLAYING_TEXT_SIZE = 128;
 

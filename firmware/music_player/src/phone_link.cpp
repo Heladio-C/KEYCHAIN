@@ -93,6 +93,25 @@ static NimBLERemoteCharacteristic* remoteCommandChar = nullptr;
 static volatile bool remoteCommandDropNeeded = false;
 
 
+//lesson 1.5: reconnect timing
+// millis() when advertising last started. Set in setupPhoneLink(), and in
+// onDisconnect(), because NimBLE restarts advertising right after onDisconnect() returns.
+// Written and read on both tasks, so volatile.
+static volatile uint32_t advertisingSinceMs = 0;
+
+// Returns a short explanation of a disconnect reason, for printing.
+//   reason: onDisconnect()'s reason, 0x200 + the Bluetooth error code
+static const char* disconnectReasonName(int reason) {
+    switch (reason) {
+        case 0x208: return "signal lost (supervision timeout)";
+        case 0x213: return "the phone hung up";
+        case 0x216: return "the board hung up";
+        case 0x222: return "the phone stopped answering (link-layer timeout)";
+        case 0x23E: return "the connection never got going";
+    }
+    return "other";
+}
+
 //bluetooth 
 // NimBLE calls these methods when something happens on the Bluetooth link.
 // They run on NimBLE's own task (on CPU core 0), not on loop()'s task (core 1),
@@ -103,7 +122,9 @@ public:
     //   server:   our NimBLE server (not needed here)
     //   connInfo: facts about this connection (the phone's address, ...)
     void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
-        Serial.printf("Connected to %s\n", connInfo.getAddress().toString().c_str());
+        uint32_t waitedMs = millis() - advertisingSinceMs;
+        Serial.printf("Connected to %s, %lu ms after advertising started\n",
+                      connInfo.getAddress().toString().c_str(), (unsigned long)waitedMs);
         if (!connInfo.isEncrypted()) {
             NimBLEDevice::startSecurity(connInfo.getConnHandle());
         }
@@ -134,12 +155,14 @@ public:
     //   reason: why. NimBLE adds 0x200 to the Bluetooth error code:
     //           0x213 = the phone hung up on purpose, 0x208 = signal lost.
     void onDisconnect(NimBLEServer* server, NimBLEConnInfo& connInfo, int reason) override {
+        advertisingSinceMs = millis();      // NimBLE restarts advertising right after this returns
         amsSetupNeeded = false;
         phoneConnHandle = BLE_HS_CONN_HANDLE_NONE;
         clearNowPlaying();
         clearSupportedCommands();
         remoteCommandDropNeeded = true;
-        Serial.printf("Disconnected (reason 0x%03X). Advertising again.\n", reason);
+        Serial.printf("Disconnected (reason 0x%03X: %s). Advertising again.\n",
+            reason, disconnectReasonName(reason));
     }
 };
 
@@ -377,7 +400,9 @@ static bool setupAms(uint16_t connHandle){
         Serial.println("AMS: remote commands off on this connection");
     }
 
-    Serial.println("AMS: subscribed. Play something on the iPhone.");
+    uint32_t sinceMs = advertisingSinceMs;  // read the older time first, then millis()
+    Serial.printf("AMS: subscribed, %lu ms after advertising started. Play something on the iPhone.\n",
+                  (unsigned long)(millis() - sinceMs));
     return true;
 }
 
@@ -402,8 +427,10 @@ void setupPhoneLink() {
     server -> setCallbacks(&phoneCallbacks, false);
     server -> advertiseOnDisconnect(true);
 
+    advertisingSinceMs = millis();
     if(startAdvertising(server)){
-        Serial.printf("Advertising as \"%s\", address %s\n", DEVICE_NAME, NimBLEDevice::getAddress().toString().c_str());
+        Serial.printf("Advertising as \"%s\", address %s, %lu ms after power-on\n", DEVICE_NAME,
+                      NimBLEDevice::getAddress().toString().c_str(), (unsigned long)advertisingSinceMs);
     } else {
         Serial.println("Could not start adversiting for some werid reason");
     }
@@ -423,6 +450,50 @@ void clearPhonePairings() {
     }
     Serial.printf("Saved pairings: %d\n", NimBLEDevice::getNumBonds());
     Serial.println("Now forget it on the iPhone too: Settings > Bluetooth > (i) > Forget This Device.");
+}
+
+//prints the bluetooth link state: saved pairings, advertising, and for each connected phone it's addresses
+// Prints the Bluetooth link's state: saved pairings, advertising, and for each
+// connected phone its addresses, security, MTU and connection timing.
+// Runs on loop()'s task (the s command).
+void printPhoneLinkStatus() {
+    NimBLEServer* server = NimBLEDevice::getServer();
+    if (server == nullptr) {
+        Serial.println("Bluetooth isn't running (setupPhoneLink() failed?)");
+        return;
+    }
+
+    uint32_t sinceMs = advertisingSinceMs;  // read the older time first, then millis()
+    uint32_t nowMs = millis();
+    Serial.printf("--- link status (%lu ms after power-on) ---\n", (unsigned long)nowMs);
+    Serial.printf("Saved pairings: %d\n", NimBLEDevice::getNumBonds());
+
+    if (server->getAdvertising()->isAdvertising()) {
+        Serial.printf("Advertising: yes, for %lu ms\n", (unsigned long)(nowMs - sinceMs));
+    } else {
+        Serial.println("Advertising: no");
+    }
+
+    std::vector<uint16_t> handles = server->getPeerDevices();
+    if (handles.empty()) {
+        Serial.println("Connected: no");
+        return;
+    }
+
+    for (uint16_t handle : handles) {
+        NimBLEConnInfo info = server->getPeerInfoByHandle(handle);
+        Serial.printf("Connected: handle %u, phone %s (identity %s)\n", (unsigned)handle,
+                      info.getAddress().toString().c_str(), info.getIdAddress().toString().c_str());
+        Serial.printf("Security: encrypted=%s bonded=%s, key %u bytes\n",
+                      info.isEncrypted() ? "yes" : "no", info.isBonded() ? "yes" : "no",
+                      (unsigned)info.getSecKeySize());
+        Serial.printf("MTU: %u bytes\n", (unsigned)info.getMTU());
+        Serial.printf("Timing: interval %.2f ms, latency %u, supervision timeout %u ms\n",
+                      info.getConnInterval() * 1.25f, (unsigned)info.getConnLatency(),
+                      (unsigned)info.getConnTimeout() * 10u);
+    }
+    bool commandsReady = (remoteCommandChar != nullptr && !remoteCommandDropNeeded);
+    Serial.printf("Remote Command: %s\n", commandsReady ? "ready" : "not ready");
 }
 
 //prints phone's command list after it changed, runs on loop()'s task 
