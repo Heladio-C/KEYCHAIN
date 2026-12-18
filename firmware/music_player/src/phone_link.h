@@ -49,6 +49,12 @@ struct NowPlaying{
     uint32_t version = 0;
     uint32_t lastChangeMs = 0;
 
+    //lesson 1.5 step 4: live position + jumps 
+    uint32_t playbackInfoCount = 0;
+    uint32_t positionJumps = 0;
+    bool hadPrediction = false;
+    float predictedSec = 0.0f;
+
 };
 
 //return copy of lastest song info
@@ -56,6 +62,12 @@ NowPlaying getNowPlaying();
 
 //return a short name for a playback state 
 const char* playbackStateName(PlaybackState state);
+
+//lesson 1.5 step 4: where the song is right now, worked out from the last PlaybackInfo
+//elapsed + rate x seconsd since it arrived 
+
+float currentPositionSec(const NowPlaying& np, uint32_t nowMs);
+
 
 
 //remote commands lesson 1.4

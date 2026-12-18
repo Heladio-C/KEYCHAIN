@@ -48,13 +48,19 @@ static volatile uint16_t phoneConnHandle = BLE_HS_CONN_HANDLE_NONE;
 static NowPlaying nowPlaying;
 static portMUX_TYPE nowPlayingLock = portMUX_INITIALIZER_UNLOCKED;
 
-//empty the song infor 
+//lesson 1.5 step 4: a playback infor whose elapsed is this far 
+
+static const float POSITION_JUMP_SEC = 1.0f;
 static void clearNowPlaying() {
     uint32_t nowMs = millis();
     portENTER_CRITICAL(&nowPlayingLock);
     uint32_t version = nowPlaying.version;
+    uint32_t playbackInfoCount = nowPlaying.playbackInfoCount;
+    uint32_t positionJumps = nowPlaying.positionJumps;
     nowPlaying = NowPlaying{};
     nowPlaying.version = version + 1;
+    nowPlaying.playbackInfoCount = playbackInfoCount;
+    nowPlaying.positionJumps = positionJumps;
     nowPlaying.lastChangeMs = nowMs;
     portEXIT_CRITICAL(&nowPlayingLock);
 }
@@ -297,9 +303,32 @@ static void parsePlaybackInfo(const char* text, PlaybackState& state, float& rat
     elapsedSec = newElapsed;
 }
 
+//lesson 1.5 step 4: where the song is now, phone sends only elapsed only now and then so we move it forward ourselves
+//position = elapsed + rate x (seconds since playbackinfo arrived)
+
+float currentPositionSec(const NowPlaying& np, uint32_t nowMs){
+    float rate = np.rate;
+    if(np.state == PlaybackState::Paused){
+        rate = 0.0f;
+    }
+    uint32_t ageMs = nowMs - np.elapsedReceivedMs;
+    float positionSec = np.elapsedSec + rate * (static_cast<float>(ageMs) * 0.001f);
+
+    if(positionSec < 0.0f){
+        positionSec = 0.0f; // rewound past the start
+    }
+
+    if(np.durationSec > 0.0f && positionSec > np.durationSec){
+        positionSec = np.durationSec;
+    }
+
+    return positionSec;
+}
+
+
+
+
 //only call while holding nowPlayingLock
-
-
 static bool replaceText(char* field, const char* newText){
     if(strcmp(field, newText) == 0){
         return false;
@@ -338,7 +367,17 @@ static void onAmsUpdate(NimBLERemoteCharacteristic* characteristic, uint8_t* dat
     // 2) Inside the lock: compare with what we have, store it, count real changes.
     bool changed = false;
     portENTER_CRITICAL(&nowPlayingLock);
+
     if (isPlaybackInfo) {
+        nowPlaying.playbackInfoCount++;
+        nowPlaying.hadPrediction = (nowPlaying.state != PlaybackState::Unknown);
+        if(nowPlaying.hadPrediction){
+            nowPlaying.predictedSec = currentPositionSec(nowPlaying, nowMs);
+            if(fabsf(elapsedSec - nowPlaying.predictedSec) >= POSITION_JUMP_SEC){
+                nowPlaying.positionJumps++;
+            }
+        }
+
         // Repeats while playing only move the elapsed time: store it, but that alone isn't a change.
         changed = (state != nowPlaying.state || rate != nowPlaying.rate);
         nowPlaying.state             = state;

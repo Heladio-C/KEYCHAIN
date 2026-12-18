@@ -16,6 +16,11 @@ static const uint32_t NOW_PLAYING_SETTLE_MS = 800;
 static const uint32_t HOLD_MS = 500;
 static const uint32_t SKIM_REPEAT_MS = 400;
 
+//lesson 1.5 step 4: the t command prints the live position this often 
+static const uint32_t POSITION_TICK_MS = 1000;
+static const int POSITION_BAR_CHARS = 20;
+static bool positionTickerOn = false;
+
 enum class ButtonEvent : uint8_t {
     None, 
     Pressed,
@@ -110,6 +115,31 @@ void printBoardInfo() {
 }
 
 
+//lesson 1.5 step 4: prints where the song is now with a text bar 
+
+void printLivePosition(const NowPlaying& np, uint32_t nowMs){
+    float positionSec = currentPositionSec(np, nowMs);
+
+    int filled = 0;
+    
+    if(np.durationSec > 0.0f){
+        filled = static_cast<int>(positionSec / np.durationSec * POSITION_BAR_CHARS);
+    }
+    if(filled > POSITION_BAR_CHARS){
+        filled = POSITION_BAR_CHARS;
+    }
+
+    char bar[POSITION_BAR_CHARS + 1];
+
+    for(int i = 0; i < POSITION_BAR_CHARS; i++){
+        bar[i] = (i < filled) ? '#' : '.';
+    }
+    bar[POSITION_BAR_CHARS] = '\0';
+    Serial.printf("[%s] %.1f of %.1f s (%s)\n", bar, positionSec, np.durationSec, playbackStateName(np.state));
+
+}
+
+
 
 
 // Prints the song info as a small block.
@@ -129,6 +159,8 @@ void printNowPlaying(const NowPlaying& np, uint32_t nowMs) {
     Serial.printf("Time:   %.1f of %.1f s (elapsed sent %lu ms ago)\n",
                   np.elapsedSec, np.durationSec,
                   (unsigned long)(nowMs - np.elapsedReceivedMs));
+    Serial.print("Now:    ");
+    printLivePosition(np, nowMs);
 }
 
 // Prints the song info after it changed and then stayed the same for
@@ -146,6 +178,54 @@ void printNowPlayingIfChanged() {
     }
     printedVersion = np.version;
     printNowPlaying(np, nowMs);
+}
+
+
+// lesson 1.5 part 4: prints 1 line per new Playback info
+void printPlaybackInfoIfNew(){
+    static uint32_t printedCount = 0;
+    static uint32_t printedJumps = 0;
+
+    NowPlaying np = getNowPlaying();
+    if(np.playbackInfoCount == printedCount){
+        return; 
+    }
+
+    uint32_t newUpdates = np.playbackInfoCount - printedCount;
+    uint32_t newJumps = np.positionJumps - printedJumps;
+    printedCount = np.playbackInfoCount;
+    printedJumps = np.positionJumps;
+
+    Serial.printf("PlaybackInfo #%lu: %s, rate %.2f, elapsed %.2f s",
+                  (unsigned long)np.playbackInfoCount, playbackStateName(np.state),
+                  np.rate, np.elapsedSec);
+
+    if (np.hadPrediction) {
+        Serial.printf(", predicted %.2f s (off by %+.2f s)", np.predictedSec,
+                      np.elapsedSec - np.predictedSec);
+    } else {
+        Serial.print(", first one on this connection");
+    }
+    if (newJumps > 0) {
+        Serial.printf("  << JUMP #%lu", (unsigned long)np.positionJumps);
+    }
+    if (newUpdates > 1) {
+        Serial.printf(" [%lu updates since the last line]", (unsigned long)newUpdates);
+    }
+    Serial.println();
+}
+
+//lesson 1.5 step 4: while ticker is on print live position 
+void updatePositionTicker() {
+    static uint32_t lastTickMs = 0;
+    if(!positionTickerOn || millis() - lastTickMs < POSITION_TICK_MS) {
+        return;
+    }
+
+    NowPlaying np = getNowPlaying();
+    uint32_t nowMs = millis();
+    lastTickMs = nowMs;
+    printLivePosition(np, nowMs);
 }
 
 
@@ -270,6 +350,10 @@ void handleSerialCommand() {
     switch (c) {
         case 'C': clearPhonePairings(); break;
         case 's': printPhoneLinkStatus(); break;
+        case 't':
+            positionTickerOn = !positionTickerOn;
+            Serial.printf("Position ticker %s\n", positionTickerOn ? "on (every 1 s)" : "off");
+            break;
         case 'F': testAmsRetry(1); break;   // test: fail 1 attempt, then the retry works
         case 'A': testAmsRetry(3); break;   // test: fail all 3 attempts (watch it give up)
         case 'p': sendCommandAndPrint("serial p", RemoteCommand::TogglePlayPause); break;
@@ -300,7 +384,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Keychain buddy: music player== ");
-    Serial.println("Lesson 1.5 step 3 AMS retry!");
+    Serial.println("Lesson 1.5 step 4 live position!");
     printBoardInfo();
 
     setupButton(bootButton);
@@ -311,8 +395,7 @@ void setup() {
     Serial.printf("Free internal RAM with Bluetooth on: %lu KB\n", (unsigned long)(ESP.getFreeHeap() / 1024));
     Serial.println("Tap KEY = next, tap BOOT = previous, KEY + BOOT = play/pause, hold KEY/BOOT = skim fwd/back.");    
     Serial.println("Don't hold BOOT while the board resets (RST, USB plug-in, end of an upload).");
-    Serial.println("Type p (play/pause), n (next), b (previous), f (skip fwd), r (skip back), i (song info), s (link status).");
-    Serial.println("Tests: F = AMS setup fails once then retries, A = it fails every attempt.");
+    Serial.println("Type p (play/pause), n (next), b (previous), f (skip fwd), r (skip back), i (song info), s (link status), t (position ticker).");    Serial.println("Tests: F = AMS setup fails once then retries, A = it fails every attempt.");
 }
 
 //runs over and over
@@ -335,5 +418,7 @@ void loop() {
     handleSerialCommand();
     updatePhoneLink();
     printNowPlayingIfChanged();
+    printPlaybackInfoIfNew();
+    updatePositionTicker();
     delay(1);
 }
