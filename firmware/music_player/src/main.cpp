@@ -16,6 +16,7 @@ static const uint32_t DEBOUNCE_MS = 25;
 static const uint32_t SERIAL_WAIT_MS = 3000;
 
 static const uint32_t NOW_PLAYING_SETTLE_MS = 800;
+static const uint32_t HOLD_MS = 500;
 
 
 enum class ButtonEvent : uint8_t {
@@ -34,6 +35,22 @@ struct Button {
 
 static Button bootButton = {"BOOT", PIN_BUTTON_BOOT, false, 0, 0};
 static Button keyButton = {"KEY", PIN_BUTTON_KEY, false, 0, 0};
+
+
+//gestures lesson 1.4: taps, holds and both buttons, built on updateButton()'s events
+enum class GestureState : uint8_t{
+    Idle, // both buttons not touched, waiting for press
+    OneDown, // one button down for less than HOLD_MS
+    Holding, //that 1 button has been down for HOLD_MS or longer
+    WaitAllUp, // gesture is over, ignore everything
+};
+
+struct Gesture{
+    GestureState state;
+    const Button* first; // button that started the gesture 
+};
+
+static Gesture gesture = {GestureState::Idle, nullptr};
 
 //setup button 
 
@@ -142,6 +159,79 @@ CommandResult sendCommandAndPrint(const char* cause, RemoteCommand command){
     return result;
 }
 
+//sends a tap's command: KEY = next track, BOOT = prev track
+//button : button that was tapped 
+void sendTap(const Button& button){
+    if(&button == &keyButton){
+        sendCommandAndPrint("KEY tap", RemoteCommand::NextTrack);
+    } else {
+        sendCommandAndPrint("BOOT tap", RemoteCommand::PreviousTrack);
+    }
+}
+
+//ends current gesture, if button is still down, waits for it to come up 
+
+void finishGesture() {
+    gesture.first = nullptr;
+    if(bootButton.isDown || keyButton.isDown) {
+        gesture.state = GestureState::WaitAllUp;
+    } else {
+        gesture.state = GestureState::Idle;
+    }
+}
+
+//feeds 1 button event into gesture logic, call it for each button
+
+void handleGestureEvent(const Button& button, ButtonEvent event, uint32_t nowMs){
+    if(event == ButtonEvent::None){
+        return;
+    }
+
+    switch (gesture.state){
+
+        case GestureState::Idle:
+            if(event == ButtonEvent::Pressed){
+                gesture.first = &button;
+                gesture.state = GestureState::OneDown;
+            }
+            break;
+        case GestureState::OneDown:
+            if(event == ButtonEvent::Pressed){
+                sendCommandAndPrint("KEY + BOOT", RemoteCommand::TogglePlayPause);
+                finishGesture();
+            } else if (event == ButtonEvent::Released && &button == gesture.first){
+                sendTap(button);
+                finishGesture();
+            }
+            break;
+        case GestureState::Holding:
+            if(event == ButtonEvent::Released && &button == gesture.first){
+                Serial.printf("%s hold ended after %lu ms (holds send nothing yet)\n",
+                button.name, (unsigned long)(nowMs - button.pressedAtMs));
+                finishGesture();
+            }
+            break;
+        case GestureState::WaitAllUp:
+            if(event == ButtonEvent::Released){
+                finishGesture();
+            }
+            break;
+    }
+}
+
+//turn a press into a hold once held for HOLD_MS or longer 
+void checkForHold(uint32_t nowMs){
+    if(gesture.state != GestureState::OneDown){
+        return;
+    }
+    uint32_t downMs = nowMs - gesture.first -> pressedAtMs;
+    if(downMs < HOLD_MS){
+        return;
+    }
+    gesture.state = GestureState::Holding;
+    Serial.printf("%s hold (down %lu ms): nothing sent skimming comes in step 3\n",
+    gesture.first -> name, (unsigned long)downMs);
+}
 
 //checks for command typed in the serial monitor call it from loop()
 void handleSerialCommand() {
@@ -179,7 +269,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Keychain buddy: music player== ");
-    Serial.println("Lesson 1.3 display bluetooth connection on lilygo");
+    Serial.println("Lesson 1.4 step 2 buttons!");
     printBoardInfo();
 
     setupButton(bootButton);
@@ -188,7 +278,8 @@ void setup() {
     //new bluetooth
     setupPhoneLink();
     Serial.printf("Free internal RAM with Bluetooth on: %lu KB\n", (unsigned long)(ESP.getFreeHeap() / 1024));
-    Serial.println("Press BOOT or KEY");
+    Serial.println("Tap KEY = next, tap BOOT = previous, KEY + BOOT = play/pause, hold = test only.");
+    Serial.println("Don't hold BOOT while the board resets (RST, USB plug-in, end of an upload).");
     Serial.println("Type p (play/pause), n (next), b (previous), f (skip fwd), r (skip back), i (song info).");
 }
 
@@ -202,6 +293,11 @@ void loop() {
 
     ButtonEvent keyEvent = updateButton(keyButton, nowMs);
     printButtonEvent(keyButton, keyEvent, nowMs);
+
+    //lesson 1.4 taps, hold and both buttons
+    handleGestureEvent(bootButton, bootEvent, nowMs);
+    handleGestureEvent(keyButton, keyEvent, nowMs);
+    checkForHold(nowMs);
 
     handleSerialCommand();
     updatePhoneLink();
