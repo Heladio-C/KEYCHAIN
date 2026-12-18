@@ -112,6 +112,17 @@ static const char* disconnectReasonName(int reason) {
     return "other";
 }
 
+//lesson 1.5 step 2: lost pairing keys 
+
+//phone that connects and leaves before link is encrypted
+static const uint8_t LOST_KEYS_STREAK = 3;
+
+//connections ina  row that end unencrypted
+static uint8_t unencryptedStreak = 0;
+
+//set by onDisconnect when the streak reaches LOST_KEYS_STREAK
+static volatile bool lostKeysHelpNeeded = false;
+
 //bluetooth 
 // NimBLE calls these methods when something happens on the Bluetooth link.
 // They run on NimBLE's own task (on CPU core 0), not on loop()'s task (core 1),
@@ -123,8 +134,9 @@ public:
     //   connInfo: facts about this connection (the phone's address, ...)
     void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
         uint32_t waitedMs = millis() - advertisingSinceMs;
-        Serial.printf("Connected to %s, %lu ms after advertising started\n",
-                      connInfo.getAddress().toString().c_str(), (unsigned long)waitedMs);
+                Serial.printf("Connected to %s (identity %s), %lu ms after advertising started\n",
+                      connInfo.getAddress().toString().c_str(),
+                      connInfo.getIdAddress().toString().c_str(), (unsigned long)waitedMs);
         if (!connInfo.isEncrypted()) {
             NimBLEDevice::startSecurity(connInfo.getConnHandle());
         }
@@ -139,6 +151,7 @@ public:
                           connInfo.getIdAddress().toString().c_str());
             phoneConnHandle = connInfo.getConnHandle();
             amsSetupNeeded = true;
+            unencryptedStreak = 0;
         } else {
             Serial.println("Pairing failed.");
         }
@@ -161,8 +174,17 @@ public:
         clearNowPlaying();
         clearSupportedCommands();
         remoteCommandDropNeeded = true;
-        Serial.printf("Disconnected (reason 0x%03X: %s). Advertising again.\n",
-            reason, disconnectReasonName(reason));
+        bool wasEncrypted = connInfo.isEncrypted();
+        Serial.printf("Disconnected (reason 0x%03X: %s)%s. Advertising again.\n",
+                      reason, disconnectReasonName(reason), wasEncrypted ? "" : ", never encrypted");
+        if (!wasEncrypted) {
+            if (unencryptedStreak < 255) {
+                unencryptedStreak++;
+            }
+            if (unencryptedStreak == LOST_KEYS_STREAK) {
+                lostKeysHelpNeeded = true;
+            }
+        }
     }
 };
 
@@ -442,11 +464,25 @@ void setupPhoneLink() {
 
 
 // Deletes every saved pairing (bond) and prints how many are left.
+// NimBLE refuses to delete a phone's keys while advertising (ble_gap_unpair()
+// returns BLE_HS_EBUSY when the phone shared its IRK, as iPhones do), so
+// advertising pauses around the delete. A connected phone gets hung up on.
 void clearPhonePairings() {
+    NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+    bool wasAdvertising = advertising->isAdvertising();
+    if (wasAdvertising) {
+        advertising->stop();
+    }
+
     if (NimBLEDevice::deleteAllBonds()) {
         Serial.println("Cleared all saved pairings.");
     } else {
         Serial.println("Couldn't clear the saved pairings.");
+    }
+
+    if (wasAdvertising) {
+        advertisingSinceMs = millis();  // before start(), as in setupPhoneLink()
+        advertising->start();
     }
     Serial.printf("Saved pairings: %d\n", NimBLEDevice::getNumBonds());
     Serial.println("Now forget it on the iPhone too: Settings > Bluetooth > (i) > Forget This Device.");
@@ -523,6 +559,18 @@ static void printSupportedCommandsIfChanged(){
 }
 
 
+// Explains what to do when phones keep leaving before the link is encrypted.
+// Runs on loop()'s task (from updatePhoneLink()).
+static void printLostKeysHelp() {
+    Serial.printf("*** %u connections in a row ended before the link was encrypted.\n",
+                  (unsigned)LOST_KEYS_STREAK);
+    Serial.printf("*** Saved pairings on the board: %d\n", NimBLEDevice::getNumBonds());
+    Serial.println("*** If that's your iPhone and it was paired before, its keys no longer match the board's.");
+    Serial.println("*** Fix: iPhone Settings > Bluetooth > (i) next to the board > Forget This Device,");
+    Serial.println("***      then pair again from nRF Connect (as in lesson 1.2).");
+    Serial.println("***      If saved pairings above isn't 0, type C first to start clean on both sides.");
+}
+
 // Does the Bluetooth work that waits on the iPhone. Called from loop().
 void updatePhoneLink() {
     //last connection ended: it's remote command pointer is not valid 
@@ -534,6 +582,12 @@ void updatePhoneLink() {
 
     //show command list when phone sent a new one
     printSupportedCommandsIfChanged();
+
+    //lesson 1.5 step 2: phones kept leaving before encryption
+    if (lostKeysHelpNeeded) {
+        lostKeysHelpNeeded = false;
+        printLostKeysHelp();
+    }
 
     if(!amsSetupNeeded){
         return;

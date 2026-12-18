@@ -298,7 +298,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Keychain buddy: music player== ");
-    Serial.println("Lesson 1.5 step 1 reconnect!");
+    Serial.println("Lesson 1.5 step 2 lost keys!");
     printBoardInfo();
 
     setupButton(bootButton);
