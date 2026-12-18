@@ -19,6 +19,9 @@ void updatePhoneLink();
 void clearPhonePairings();
 void printPhoneLinkStatus();
 
+//test lesson 1.5
+void testAmsRetry(uint8_t forcedFailures);
+
 static const size_t NOW_PLAYING_TEXT_SIZE = 128;
 
 enum class PlaybackState : uint8_t {

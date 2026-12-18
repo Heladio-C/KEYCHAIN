@@ -123,6 +123,36 @@ static uint8_t unencryptedStreak = 0;
 //set by onDisconnect when the streak reaches LOST_KEYS_STREAK
 static volatile bool lostKeysHelpNeeded = false;
 
+//lesson 1.5 step 3: retry a failed AMS setup
+
+// How many times setupAms() may run for one connection: the first try + up to 2 retries.
+static const uint8_t AMS_SETUP_MAX_ATTEMPTS = 3;
+
+// Pause between a failed attempt and the next one.
+static const uint32_t AMS_RETRY_PAUSE_MS = 1000;
+
+// One run of setup attempts for one connection. loop()'s task only, so no volatile.
+struct AmsSetupRun {
+    uint16_t connHandle;         // the connection these attempts are for
+    uint8_t attemptsMade;        // attempts so far in this run
+    bool retryPending;           // true = the next attempt waits for the pause to end
+    uint32_t lastFailMs;         // millis() when the last attempt failed
+    uint8_t forcedFailuresLeft;  // test only (F, A): attempts still to fail on purpose
+};
+
+static AmsSetupRun amsRun = {BLE_HS_CONN_HANDLE_NONE, 0, false, 0, 0};
+
+// Set by onDisconnect: a retry still waiting was for that connection, so it must not run.
+static volatile bool amsRetryCancelNeeded = false;
+
+// The server's one NimBLEClient. getClient() makes it once and returns the same object
+// every time after; only deleteClient() would free it, and we never call that.
+// loop()'s task only.
+static NimBLEClient* amsClient = nullptr;
+
+
+
+
 //bluetooth 
 // NimBLE calls these methods when something happens on the Bluetooth link.
 // They run on NimBLE's own task (on CPU core 0), not on loop()'s task (core 1),
@@ -174,6 +204,7 @@ public:
         clearNowPlaying();
         clearSupportedCommands();
         remoteCommandDropNeeded = true;
+        amsRetryCancelNeeded = true;
         bool wasEncrypted = connInfo.isEncrypted();
         Serial.printf("Disconnected (reason 0x%03X: %s)%s. Advertising again.\n",
                       reason, disconnectReasonName(reason), wasEncrypted ? "" : ", never encrypted");
@@ -377,13 +408,16 @@ static bool setupRemoteCommand(NimBLERemoteService* ams){
 //finds ams on the iphone, turns on it's update
 //sends a request waits for phone's answer, 
 
-static bool setupAms(uint16_t connHandle){
-    NimBLEServer* server = NimBLEDevice::getServer();
-    //getClient() deletes servies it found last time, so old pointer points at freed memory
+static bool setupAms(uint16_t connHandle, bool newConnection, bool failOnPurpose){
     remoteCommandChar = nullptr;
-    NimBLEClient* client = server -> getClient(connHandle);
-    if(client == nullptr){
-        Serial.println("AMS: no client for connection");
+
+    NimBLEClient* client = amsClient;
+    if(newConnection){
+        client = NimBLEDevice::getServer() -> getClient(connHandle);
+        amsClient = client;
+    }
+    if(client == nullptr || client -> getConnHandle() != connHandle){
+        Serial.println("AMS: no client for this connection");
         return false;
     }
     Serial.printf("AMS: looking for AMS (MTU %u)...\n", (unsigned)client -> getMTU());
@@ -402,6 +436,12 @@ static bool setupAms(uint16_t connHandle){
     // 1) Turn on notifications and name the function that handles them.
     if (!entityUpdate->subscribe(true, onAmsUpdate)) {
         Serial.println("AMS: couldn't subscribe.");
+        return false;
+    }
+
+        // Test (lesson 1.5 step 3): fail here, where a real "couldn't register" would.
+    if (failOnPurpose) {
+        Serial.println("AMS: TEST: failing this attempt on purpose (before registering).");
         return false;
     }
 
@@ -427,6 +467,93 @@ static bool setupAms(uint16_t connHandle){
                   (unsigned long)(millis() - sinceMs));
     return true;
 }
+
+
+//lesson 1.5 step 3: retry a failed AMS setup
+
+// Runs one attempt of amsRun. If it fails while the phone is still connected and
+// attempts are left, it schedules the next one AMS_RETRY_PAUSE_MS later.
+// loop()'s task only.
+//   newConnection: passed on to setupAms() (true only for a new connection's first try)
+static void runAmsSetupAttempt(bool newConnection) {
+    amsRun.attemptsMade++;
+    bool failOnPurpose = (amsRun.forcedFailuresLeft > 0);
+    if (failOnPurpose) {
+        amsRun.forcedFailuresLeft--;
+    }
+
+    uint32_t startMs = millis();
+    bool worked = setupAms(amsRun.connHandle, newConnection, failOnPurpose);
+    uint32_t tookMs = millis() - startMs;
+
+    if (worked) {
+        if (amsRun.attemptsMade > 1) {
+            Serial.printf("AMS: setup worked on attempt %u (%lu ms)\n",
+                          (unsigned)amsRun.attemptsMade, (unsigned long)tookMs);
+        }
+        return;
+    }
+    if (amsRetryCancelNeeded) {
+        // onDisconnect already ran: the link is gone, so another try can't help.
+        Serial.println("AMS: setup failed and the phone disconnected; no retry.");
+        return;
+    }
+    if (amsRun.attemptsMade >= AMS_SETUP_MAX_ATTEMPTS) {
+        Serial.printf("AMS: gave up after %u attempts. Reconnect the phone, or type F to try again.\n",
+                      (unsigned)amsRun.attemptsMade);
+        return;
+    }
+    amsRun.retryPending = true;
+    amsRun.lastFailMs = millis();
+    Serial.printf("AMS: attempt %u of %u failed after %lu ms, trying again in %lu ms\n",
+                  (unsigned)amsRun.attemptsMade, (unsigned)AMS_SETUP_MAX_ATTEMPTS,
+                  (unsigned long)tookMs, (unsigned long)AMS_RETRY_PAUSE_MS);
+}
+
+
+// Starts a new run of attempts and runs the first one now. Replaces any retry still waiting.
+//   connHandle:     the connection to set AMS up on
+//   newConnection:  true = this connection's first setup (after onAuthenticationComplete)
+//   forcedFailures: test only: how many attempts fail on purpose (0 normally)
+static void startAmsSetup(uint16_t connHandle, bool newConnection, uint8_t forcedFailures) {
+    amsRun.connHandle = connHandle;
+    amsRun.attemptsMade = 0;
+    amsRun.retryPending = false;
+    amsRun.lastFailMs = 0;
+    amsRun.forcedFailuresLeft = forcedFailures;
+    runAmsSetupAttempt(newConnection);
+}
+
+// Runs the waiting retry once its pause is over. Called from updatePhoneLink().
+static void updateAmsRetry() {
+    if (!amsRun.retryPending) {
+        return;
+    }
+    uint32_t nowMs = millis();
+    if (nowMs - amsRun.lastFailMs < AMS_RETRY_PAUSE_MS) {
+        return;     // still pausing; loop() keeps running meanwhile
+    }
+    amsRun.retryPending = false;
+    Serial.printf("AMS: retry, attempt %u of %u, %lu ms after the last one failed\n",
+                  (unsigned)(amsRun.attemptsMade + 1), (unsigned)AMS_SETUP_MAX_ATTEMPTS,
+                  (unsigned long)(nowMs - amsRun.lastFailMs));
+    runAmsSetupAttempt(false);
+}
+
+// Test (lesson 1.5 step 3, the F and A commands): sets AMS up again on the connected
+// phone, and makes the first forcedFailures attempts fail on purpose. loop()'s task only.
+void testAmsRetry(uint8_t forcedFailures) {
+    uint16_t connHandle = phoneConnHandle;
+    if (connHandle == BLE_HS_CONN_HANDLE_NONE) {
+        Serial.println("AMS test: no paired phone is connected.");
+        return;
+    }
+    Serial.printf("AMS test: setting AMS up again, %u attempt(s) will fail on purpose\n",
+                  (unsigned)forcedFailures);
+    startAmsSetup(connHandle, false, forcedFailures);
+}
+
+
 
 
 
@@ -589,14 +716,26 @@ void updatePhoneLink() {
         printLostKeysHelp();
     }
 
-    if(!amsSetupNeeded){
+        //lesson 1.5 step 3: the connection ended, so a retry still waiting for it is cancelled
+    if (amsRetryCancelNeeded) {
+        amsRetryCancelNeeded = false;
+        if (amsRun.retryPending) {
+            amsRun.retryPending = false;
+            Serial.println("AMS: the phone disconnected, retry cancelled.");
+        }
+    }
+
+    // A new encryption starts a new run (and replaces any retry still waiting).
+    if (amsSetupNeeded) {
+        amsSetupNeeded = false;
+        uint16_t connHandle = phoneConnHandle;
+        startAmsSetup(connHandle, true, 0);
         return;
     }
 
-    amsSetupNeeded = false;
-    uint16_t connHandle = phoneConnHandle;
-    setupAms(connHandle);
+    updateAmsRetry();
 }
+
 
 // Returns a copy of the song info, taken under the lock so it's never half-updated.
 NowPlaying getNowPlaying() {

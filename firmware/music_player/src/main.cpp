@@ -270,6 +270,8 @@ void handleSerialCommand() {
     switch (c) {
         case 'C': clearPhonePairings(); break;
         case 's': printPhoneLinkStatus(); break;
+        case 'F': testAmsRetry(1); break;   // test: fail 1 attempt, then the retry works
+        case 'A': testAmsRetry(3); break;   // test: fail all 3 attempts (watch it give up)
         case 'p': sendCommandAndPrint("serial p", RemoteCommand::TogglePlayPause); break;
         case 'n': sendCommandAndPrint("serial n", RemoteCommand::NextTrack); break;
         case 'b': sendCommandAndPrint("serial b", RemoteCommand::PreviousTrack); break;
@@ -298,7 +300,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Keychain buddy: music player== ");
-    Serial.println("Lesson 1.5 step 2 lost keys!");
+    Serial.println("Lesson 1.5 step 3 AMS retry!");
     printBoardInfo();
 
     setupButton(bootButton);
@@ -309,7 +311,9 @@ void setup() {
     Serial.printf("Free internal RAM with Bluetooth on: %lu KB\n", (unsigned long)(ESP.getFreeHeap() / 1024));
     Serial.println("Tap KEY = next, tap BOOT = previous, KEY + BOOT = play/pause, hold KEY/BOOT = skim fwd/back.");    
     Serial.println("Don't hold BOOT while the board resets (RST, USB plug-in, end of an upload).");
-    Serial.println("Type p (play/pause), n (next), b (previous), f (skip fwd), r (skip back), i (song info), s (link status).");}
+    Serial.println("Type p (play/pause), n (next), b (previous), f (skip fwd), r (skip back), i (song info), s (link status).");
+    Serial.println("Tests: F = AMS setup fails once then retries, A = it fails every attempt.");
+}
 
 //runs over and over
 
