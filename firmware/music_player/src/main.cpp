@@ -1,6 +1,3 @@
-//lesson 1.1 prove that the toolchain works 
-
-
 #include <Arduino.h>
 #include <phone_link.h>
 
@@ -17,7 +14,7 @@ static const uint32_t SERIAL_WAIT_MS = 3000;
 
 static const uint32_t NOW_PLAYING_SETTLE_MS = 800;
 static const uint32_t HOLD_MS = 500;
-
+static const uint32_t SKIM_REPEAT_MS = 400;
 
 enum class ButtonEvent : uint8_t {
     None, 
@@ -48,9 +45,12 @@ enum class GestureState : uint8_t{
 struct Gesture{
     GestureState state;
     const Button* first; // button that started the gesture 
+    bool skimming;
+    uint32_t lastSkimEndMs;
+    uint16_t skimCount;
 };
 
-static Gesture gesture = {GestureState::Idle, nullptr};
+static Gesture gesture = {GestureState::Idle, nullptr, false, 0, 0};
 
 //setup button 
 
@@ -169,6 +169,24 @@ void sendTap(const Button& button){
     }
 }
 
+//sends 1 skip for the held button, if not sent this hold stops skimming, so reason prints once instead of every SKIM_REPEAT_MS
+void sendSkim() {
+    CommandResult result;
+    if(gesture.first == &keyButton){
+        result = sendCommandAndPrint("KEY hold", RemoteCommand::SkipForward);
+    } else{
+        result = sendCommandAndPrint("BOOT hold", RemoteCommand::SkipBackward);
+    }
+    gesture.lastSkimEndMs = millis();
+    if(result == CommandResult::Sent){
+        gesture.skimCount++;
+    } else {
+        gesture.skimming = false;
+    }
+}
+
+
+
 //ends current gesture, if button is still down, waits for it to come up 
 
 void finishGesture() {
@@ -206,8 +224,9 @@ void handleGestureEvent(const Button& button, ButtonEvent event, uint32_t nowMs)
             break;
         case GestureState::Holding:
             if(event == ButtonEvent::Released && &button == gesture.first){
-                Serial.printf("%s hold ended after %lu ms (holds send nothing yet)\n",
-                button.name, (unsigned long)(nowMs - button.pressedAtMs));
+                Serial.printf("%s hold ended after %lu ms, %u skips sent\n",
+                            button.name, (unsigned long)(nowMs - button.pressedAtMs),
+                            (unsigned)gesture.skimCount);
                 finishGesture();
             }
             break;
@@ -219,19 +238,28 @@ void handleGestureEvent(const Button& button, ButtonEvent event, uint32_t nowMs)
     }
 }
 
-//turn a press into a hold once held for HOLD_MS or longer 
-void checkForHold(uint32_t nowMs){
-    if(gesture.state != GestureState::OneDown){
+//1 down : at HOLD_MS the press becomes a hold
+//holidng another skip every SKIM_REPEAT_MS unitl button is up again or skip isn't sent
+//nowMs: millis() start of this loop()
+
+void updateHold(uint32_t nowMs){
+    if(gesture.state == GestureState::OneDown){
+        if(nowMs - gesture.first -> pressedAtMs < HOLD_MS){
+            return;
+        }
+        gesture.state = GestureState::Holding;
+        gesture.skimming = true;
+        gesture.skimCount = 0;
+        sendSkim();
         return;
     }
-    uint32_t downMs = nowMs - gesture.first -> pressedAtMs;
-    if(downMs < HOLD_MS){
-        return;
+
+    if(gesture.state == GestureState::Holding && gesture.skimming && nowMs - gesture.lastSkimEndMs >= SKIM_REPEAT_MS){
+        sendSkim();
     }
-    gesture.state = GestureState::Holding;
-    Serial.printf("%s hold (down %lu ms): nothing sent skimming comes in step 3\n",
-    gesture.first -> name, (unsigned long)downMs);
 }
+
+
 
 //checks for command typed in the serial monitor call it from loop()
 void handleSerialCommand() {
@@ -278,8 +306,7 @@ void setup() {
     //new bluetooth
     setupPhoneLink();
     Serial.printf("Free internal RAM with Bluetooth on: %lu KB\n", (unsigned long)(ESP.getFreeHeap() / 1024));
-    Serial.println("Tap KEY = next, tap BOOT = previous, KEY + BOOT = play/pause, hold = test only.");
-    Serial.println("Don't hold BOOT while the board resets (RST, USB plug-in, end of an upload).");
+    Serial.println("Tap KEY = next, tap BOOT = previous, KEY + BOOT = play/pause, hold KEY/BOOT = skim fwd/back.");    Serial.println("Don't hold BOOT while the board resets (RST, USB plug-in, end of an upload).");
     Serial.println("Type p (play/pause), n (next), b (previous), f (skip fwd), r (skip back), i (song info).");
 }
 
@@ -297,7 +324,8 @@ void loop() {
     //lesson 1.4 taps, hold and both buttons
     handleGestureEvent(bootButton, bootEvent, nowMs);
     handleGestureEvent(keyButton, keyEvent, nowMs);
-    checkForHold(nowMs);
+
+    updateHold(nowMs);
 
     handleSerialCommand();
     updatePhoneLink();
