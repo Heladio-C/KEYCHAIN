@@ -93,18 +93,6 @@ void printBoardInfo() {
 }
 
 
-// Checks for a command typed in the serial monitor. Call it from loop().
-//   C (capital): delete every saved pairing
-void handleSerialCommand() {
-    if (Serial.available() == 0) {
-        return;                 // nothing typed
-    }
-    int c = Serial.read();      // the next typed byte
-    if(c == 'C'){
-        clearPhonePairings();
-    }
-}
-
 
 
 // Prints the song info as a small block.
@@ -143,6 +131,40 @@ void printNowPlayingIfChanged() {
     printNowPlaying(np, nowMs);
 }
 
+
+//sends 1 remote command to iphone and prints what happened and how long it took 
+CommandResult sendCommandAndPrint(const char* cause, RemoteCommand command){
+    uint32_t startMs = millis();
+    CommandResult result = sendRemoteCommand(command);
+    uint32_t tookMs = millis() - startMs;
+     Serial.printf("%s -> %s: %s (%lu ms)\n", cause, remoteCommandName(command),
+                  commandResultName(result), (unsigned long)tookMs);
+    return result;
+}
+
+
+//checks for command typed in the serial monitor call it from loop()
+void handleSerialCommand() {
+    if (Serial.available() == 0) {
+        return;                 // nothing typed
+    }
+    int c = Serial.read();      // the next typed byte
+    switch (c) {
+        case 'C': clearPhonePairings(); break;
+        case 'p': sendCommandAndPrint("serial p", RemoteCommand::TogglePlayPause); break;
+        case 'n': sendCommandAndPrint("serial n", RemoteCommand::NextTrack); break;
+        case 'b': sendCommandAndPrint("serial b", RemoteCommand::PreviousTrack); break;
+        case 'f': sendCommandAndPrint("serial f", RemoteCommand::SkipForward); break;
+        case 'r': sendCommandAndPrint("serial r", RemoteCommand::SkipBackward); break;
+        case 'i': {
+            NowPlaying np = getNowPlaying();
+            printNowPlaying(np, millis());      // millis() after the copy, never before
+            break;
+        }
+        default: break;         // anything else (Enter, other keys): ignore
+    }
+}
+
 //setup and loop 
 
 void setup() {
@@ -167,6 +189,7 @@ void setup() {
     setupPhoneLink();
     Serial.printf("Free internal RAM with Bluetooth on: %lu KB\n", (unsigned long)(ESP.getFreeHeap() / 1024));
     Serial.println("Press BOOT or KEY");
+    Serial.println("Type p (play/pause), n (next), b (previous), f (skip fwd), r (skip back), i (song info).");
 }
 
 //runs over and over

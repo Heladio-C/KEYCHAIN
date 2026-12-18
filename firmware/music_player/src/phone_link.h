@@ -52,3 +52,44 @@ NowPlaying getNowPlaying();
 
 //return a short name for a playback state 
 const char* playbackStateName(PlaybackState state);
+
+
+//remote commands lesson 1.4
+
+//ams remote commnd IDs 
+
+enum class RemoteCommand : uint8_t {
+    Play = 0,
+    Pause = 1, 
+    TogglePlayPause = 2,
+    NextTrack = 3, 
+    PreviousTrack = 4,
+    VolumeUp = 5,
+    VolumeDown = 6,
+    AdvanceRepeatMode = 7,
+    AdvanceShuffleMode = 8,
+    SkipForward = 9,
+    SkipBackward = 10,
+    LikeTrack = 11,
+    DislikeTrack = 12,
+    BookmarkTrack = 13,
+};
+
+
+//what happend when we tried to send a command
+
+enum class CommandResult : uint8_t {
+    Sent,
+    NotSupported,
+    NotReady,
+    Failed,
+};
+
+//sends 1 command to iphone music app, if app supports it 
+//call from loop() only 
+
+CommandResult sendRemoteCommand(RemoteCommand command);
+
+//short names, for printing
+const char* remoteCommandName(RemoteCommand command);
+const char* commandResultName(CommandResult result);

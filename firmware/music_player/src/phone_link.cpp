@@ -17,7 +17,7 @@ static NimBLEUUID AMS_SERVICE_UUID("89D3502B-0F36-433A-8EF4-C502AD55F8DC");
 
 //ams characteristic we use 
 static NimBLEUUID AMS_ENTITY_UPDATE_UUID("2F7CABCE-808D-411F-9A0C-BB92BA96C102");
-
+static NimBLEUUID AMS_REMOTE_COMMAND_UUID("9B3C81D8-57B1-4A8A-B8DF-0E56F7CA51C2");
 
 //entity IDS which part of the phones music player an update is about
 static const uint8_t ENTITY_PLAYER = 0;
@@ -59,6 +59,38 @@ static void clearNowPlaying() {
     portEXIT_CRITICAL(&nowPlayingLock);
 }
 
+//remote commands 1.4 lesson
+
+static uint32_t supportedCommandMask = 0;
+static uint32_t supportedCommandsVersion = 0;
+static portMUX_TYPE supportedCommandsLock = portMUX_INITIALIZER_UNLOCKED;
+
+//the bit for 1 command ID in supportedCommandMask
+static uint32_t commandBit(uint8_t id){
+    return 1UL << id;
+}
+
+//copies the mask and it's version together, so they always match 
+static void readSupportedCommands(uint32_t& mask, uint32_t& version){
+    portENTER_CRITICAL(&supportedCommandsLock);
+    mask = supportedCommandMask;
+    version = supportedCommandsVersion;
+    portEXIT_CRITICAL(&supportedCommandsLock);
+}
+
+//empties the list 
+static void clearSupportedCommands() {
+    portENTER_CRITICAL(&supportedCommandsLock);
+    supportedCommandMask = 0;
+    supportedCommandsVersion++;
+    portEXIT_CRITICAL(&supportedCommandsLock);
+}
+
+//remote command characteristic 
+static NimBLERemoteCharacteristic* remoteCommandChar = nullptr;
+
+//set by ondisconnect
+static volatile bool remoteCommandDropNeeded = false;
 
 
 //bluetooth 
@@ -105,6 +137,8 @@ public:
         amsSetupNeeded = false;
         phoneConnHandle = BLE_HS_CONN_HANDLE_NONE;
         clearNowPlaying();
+        clearSupportedCommands();
+        remoteCommandDropNeeded = true;
         Serial.printf("Disconnected (reason 0x%03X). Advertising again.\n", reason);
     }
 };
@@ -255,12 +289,53 @@ static void onAmsUpdate(NimBLERemoteCharacteristic* characteristic, uint8_t* dat
     
 }
 
+
+
+//runs on NimBLE's task each time the phone sends the list of commands 
+//1 byte per command id 
+
+static void onRemoteCommandList(NimBLERemoteCharacteristic* characteristic, uint8_t* data, size_t length, bool isNotify){
+    uint32_t mask = 0;
+    for(size_t i = 0; i < length; i++){
+        if(data[i] < 32){
+            mask |= commandBit(data[i]);
+        }
+    }
+    portENTER_CRITICAL(&supportedCommandsLock);
+    supportedCommandMask = mask;
+    supportedCommandsVersion++;
+    portEXIT_CRITICAL(&supportedCommandsLock);
+}
+
+//finds remote command, print which kind of wrtie the phone allows on it 
+
+static bool setupRemoteCommand(NimBLERemoteService* ams){
+    NimBLERemoteCharacteristic* remoteCommand = ams -> getCharacteristic(AMS_REMOTE_COMMAND_UUID);
+    if(remoteCommand == nullptr){
+        Serial.println("AMS: Remote command characteristic not found");
+        return false;
+    }
+    Serial.printf("AMS: Remote Command: write=%s, write without response=%s, notify=%s\n",
+                  remoteCommand->canWrite() ? "yes" : "no",
+                  remoteCommand->canWriteNoResponse() ? "yes" : "no",
+                  remoteCommand->canNotify() ? "yes" : "no");
+    if(!remoteCommand -> subscribe(true, onRemoteCommandList)){
+        Serial.println("AMS: couldn't subscribe to the command list");
+        return false;
+    }
+
+    remoteCommandChar = remoteCommand;
+    return true;
+}
+
 //setting up AMS 
 //finds ams on the iphone, turns on it's update
 //sends a request waits for phone's answer, 
 
 static bool setupAms(uint16_t connHandle){
     NimBLEServer* server = NimBLEDevice::getServer();
+    //getClient() deletes servies it found last time, so old pointer points at freed memory
+    remoteCommandChar = nullptr;
     NimBLEClient* client = server -> getClient(connHandle);
     if(client == nullptr){
         Serial.println("AMS: no client for connection");
@@ -292,6 +367,14 @@ static bool setupAms(uint16_t connHandle){
         !entityUpdate->writeValue(trackRequest, sizeof(trackRequest), true)) {
         Serial.println("AMS: couldn't register for updates.");
         return false;
+    }
+
+    //remote commands if this part fails song info still works 
+
+    if(setupRemoteCommand(ams)){
+        Serial.println("AMS: remote commands ready");
+    } else {
+        Serial.println("AMS: remote commands off on this connection");
     }
 
     Serial.println("AMS: subscribed. Play something on the iPhone.");
@@ -342,15 +425,51 @@ void clearPhonePairings() {
     Serial.println("Now forget it on the iPhone too: Settings > Bluetooth > (i) > Forget This Device.");
 }
 
+//prints phone's command list after it changed, runs on loop()'s task 
+static void printSupportedCommandsIfChanged(){
+    static uint32_t printedVersion = 0;
+    uint32_t mask = 0;
+    uint32_t version = 0;
+    readSupportedCommands(mask, version);
+    if(version == printedVersion){
+        return; // same list as last time
+    }
+
+    printedVersion = version;
+
+    Serial.printf("AMS: commands the app supports now (list #%lu):", (unsigned long)version);
+    if(mask == 0){
+        Serial.println(" none");
+        return;
+    }
+
+    for(uint8_t id = 0; id < 32; id++){
+        if(mask & commandBit(id)){
+            Serial.printf(" %u=%s", (unsigned)id, remoteCommandName(static_cast<RemoteCommand>(id)));
+        }
+    }
+    Serial.println();
+}
 
 
 // Does the Bluetooth work that waits on the iPhone. Called from loop().
 void updatePhoneLink() {
-    if (!amsSetupNeeded) {
-        return;                 // nothing to do (almost every time round)
+    //last connection ended: it's remote command pointer is not valid 
+
+    if(remoteCommandDropNeeded){
+        remoteCommandDropNeeded = false;
+        remoteCommandChar = nullptr;
     }
-    amsSetupNeeded = false;     // clear first: a new request during setup then isn't lost
-    uint16_t connHandle = phoneConnHandle;    // read the volatile once, use the copy
+
+    //show command list when phone sent a new one
+    printSupportedCommandsIfChanged();
+
+    if(!amsSetupNeeded){
+        return;
+    }
+
+    amsSetupNeeded = false;
+    uint16_t connHandle = phoneConnHandle;
     setupAms(connHandle);
 }
 
@@ -360,6 +479,30 @@ NowPlaying getNowPlaying() {
     NowPlaying copy = nowPlaying;
     portEXIT_CRITICAL(&nowPlayingLock);
     return copy;
+}
+
+//sends 1 command to iphone music app, if app supports it 
+//runs on loop() task only 
+//returns sent if the phone accepted it, else reason why not sent  or didn't work
+
+CommandResult sendRemoteCommand(RemoteCommand command){
+    if(remoteCommandChar == nullptr || remoteCommandDropNeeded){
+        return CommandResult::NotReady;
+    }
+
+    uint8_t id = static_cast<uint8_t> (command);
+    uint32_t mask = 0;
+    uint32_t version = 0;
+    readSupportedCommands(mask, version);
+    if(id >= 32 || (mask & commandBit(id)) == 0){
+        return CommandResult::NotSupported; // not in apps list 
+    }
+
+    if(!remoteCommandChar -> writeValue(&id, 1, true)){
+        return CommandResult::Failed;
+    }
+
+    return CommandResult::Sent;
 }
 
 // Returns a short name for a playback state, for printing.
@@ -372,4 +515,39 @@ const char* playbackStateName(PlaybackState state) {
         case PlaybackState::Unknown:        break;
     }
     return "unknown";
+}
+
+
+//return commands name from the AMS spec 
+
+// Returns the command's name from the AMS spec (without "RemoteCommandID").
+const char* remoteCommandName(RemoteCommand command) {
+    switch (command) {
+        case RemoteCommand::Play:               return "Play";
+        case RemoteCommand::Pause:              return "Pause";
+        case RemoteCommand::TogglePlayPause:    return "TogglePlayPause";
+        case RemoteCommand::NextTrack:          return "NextTrack";
+        case RemoteCommand::PreviousTrack:      return "PreviousTrack";
+        case RemoteCommand::VolumeUp:           return "VolumeUp";
+        case RemoteCommand::VolumeDown:         return "VolumeDown";
+        case RemoteCommand::AdvanceRepeatMode:  return "AdvanceRepeatMode";
+        case RemoteCommand::AdvanceShuffleMode: return "AdvanceShuffleMode";
+        case RemoteCommand::SkipForward:        return "SkipForward";
+        case RemoteCommand::SkipBackward:       return "SkipBackward";
+        case RemoteCommand::LikeTrack:          return "LikeTrack";
+        case RemoteCommand::DislikeTrack:       return "DislikeTrack";
+        case RemoteCommand::BookmarkTrack:      return "BookmarkTrack";
+    }
+    return "reserved";      // an ID the spec doesn't define (14-255)
+}
+
+// Returns a short explanation of a send result, for printing.
+const char* commandResultName(CommandResult result) {
+    switch (result) {
+        case CommandResult::Sent:         return "sent (the phone passed it to the app)";
+        case CommandResult::NotSupported: return "not sent: the current app doesn't support it";
+        case CommandResult::NotReady:     return "not sent: no phone, or AMS not set up yet";
+        case CommandResult::Failed:       return "failed: the phone refused it or the link dropped";
+    }
+    return "?";
 }
