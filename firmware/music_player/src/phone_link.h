@@ -21,6 +21,8 @@ void printPhoneLinkStatus();
 
 //test lesson 1.5
 void testAmsRetry(uint8_t forcedFailures);
+void toggleSmallMtuTest();  // lesson 1.5 step 5, M: preferred MTU 23 <-> normal, from the next connection
+void testTruncateTitle();   // lesson 1.5 step 5, T: cut the title to 17 bytes and watch it get fetched
 
 static const size_t NOW_PLAYING_TEXT_SIZE = 128;
 

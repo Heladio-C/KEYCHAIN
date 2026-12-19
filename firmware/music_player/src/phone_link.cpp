@@ -18,6 +18,8 @@ static NimBLEUUID AMS_SERVICE_UUID("89D3502B-0F36-433A-8EF4-C502AD55F8DC");
 //ams characteristic we use 
 static NimBLEUUID AMS_ENTITY_UPDATE_UUID("2F7CABCE-808D-411F-9A0C-BB92BA96C102");
 static NimBLEUUID AMS_REMOTE_COMMAND_UUID("9B3C81D8-57B1-4A8A-B8DF-0E56F7CA51C2");
+static NimBLEUUID AMS_ENTITY_ATTRIBUTE_UUID("C6B2F38C-23AB-46D8-A6AB-A3A870BBD5D7");  // lesson 1.5 step 5
+
 
 //entity IDS which part of the phones music player an update is about
 static const uint8_t ENTITY_PLAYER = 0;
@@ -32,6 +34,27 @@ static const uint8_t TRACK_ARTIST = 0;
 static const uint8_t TRACK_ALBUM = 1;
 static const uint8_t TRACK_TITLE = 2;
 static const uint8_t TRACK_DURATION = 3;
+
+//lesson 1.5 step 5: 3rd byte of an update & it's flags bit 0 = phone cut the value 
+static const uint8_t ENTITY_UPDATE_FLAG_TRUNCATED = 0x01;
+
+//text values that can arrive cut short, values place in this table is it's bit in 
+//truncatedfields 
+struct TextField {
+    uint8_t entity;
+    uint8_t attribute;
+    const char* name;
+};
+
+static const TextField TEXT_FIELDS[] = {
+    {ENTITY_TRACK,  TRACK_TITLE,  "title"},
+    {ENTITY_TRACK,  TRACK_ARTIST, "artist"},
+    {ENTITY_TRACK,  TRACK_ALBUM,  "album"},
+    {ENTITY_PLAYER, PLAYER_NAME,  "app name"},
+};
+
+static const uint8_t TEXT_FIELD_COUNT = sizeof(TEXT_FIELDS) / sizeof(TEXT_FIELDS[0]);
+static const uint16_t FETCH_MIN_MTU = NOW_PLAYING_TEXT_SIZE + 1;
 
 
 //advertisement each fied in the packet is length type data 
@@ -48,6 +71,12 @@ static volatile uint16_t phoneConnHandle = BLE_HS_CONN_HANDLE_NONE;
 static NowPlaying nowPlaying;
 static portMUX_TYPE nowPlayingLock = portMUX_INITIALIZER_UNLOCKED;
 
+//lesson 1.5 step 5: text values that arrived cut short, waiting for loop() to fetch
+static uint8_t truncatedFields = 0;
+static NimBLERemoteCharacteristic* entityAttributeChar = nullptr;
+static bool fetchWaitNoticePrinted = false;
+
+
 //lesson 1.5 step 4: a playback infor whose elapsed is this far 
 
 static const float POSITION_JUMP_SEC = 1.0f;
@@ -62,6 +91,7 @@ static void clearNowPlaying() {
     nowPlaying.playbackInfoCount = playbackInfoCount;
     nowPlaying.positionJumps = positionJumps;
     nowPlaying.lastChangeMs = nowMs;
+    truncatedFields = 0;
     portEXIT_CRITICAL(&nowPlayingLock);
 }
 
@@ -338,6 +368,30 @@ static bool replaceText(char* field, const char* newText){
     return true;
 }
 
+
+//lesson 1.5 step 5: which TEXT_FIELDS entry an update is about 
+//returns it's index or -1 if it isn't a text value 
+static int findTextField(uint8_t entity, uint8_t attribute){
+    for(uint8_t i = 0; i < TEXT_FIELD_COUNT; i++){
+        if(TEXT_FIELDS[i].entity == entity && TEXT_FIELDS[i].attribute == attribute){
+            return i;
+        }
+    }
+    return -1;
+}
+
+//lesson 1.5 step 5: the nowPlaying buffer that holds TEXT_FIELDS[index]
+static char* textFieldBuffer(NowPlaying& np, int index){
+    uint8_t entity = TEXT_FIELDS[index].entity;
+    uint8_t attribute = TEXT_FIELDS[index].attribute;
+    if(entity == ENTITY_TRACK && attribute == TRACK_TITLE) return np.title;
+    if(entity == ENTITY_TRACK && attribute == TRACK_ARTIST) return np.artist;
+    if(entity == ENTITY_TRACK && attribute == TRACK_ALBUM) return np.album;
+    return np.app;
+}
+
+
+
 //run of NimBLE's task each time the iphone sends a AMS update
 static void onAmsUpdate(NimBLERemoteCharacteristic* characteristic, uint8_t* data, size_t length, bool isNotify){
     if(length < 3) {
@@ -347,6 +401,8 @@ static void onAmsUpdate(NimBLERemoteCharacteristic* characteristic, uint8_t* dat
     uint32_t nowMs = millis();
     uint8_t entity = data[0];
     uint8_t attribute = data[1];
+    bool truncated = (data[2] & ENTITY_UPDATE_FLAG_TRUNCATED) != 0;
+    int textIndex = findTextField(entity, attribute);
 
     //outside of lock, copy the text and turn numbers into numbers 
     char text[NOW_PLAYING_TEXT_SIZE];
@@ -395,6 +451,16 @@ static void onAmsUpdate(NimBLERemoteCharacteristic* characteristic, uint8_t* dat
         changed = replaceText(nowPlaying.artist, text);
     } else if (entity == ENTITY_TRACK && attribute == TRACK_ALBUM) {
         changed = replaceText(nowPlaying.album, text);
+    }
+
+    //lesson 1.5 step 5:remember which text values are cut short right now 
+    if(textIndex >= 0){
+        uint8_t bit = static_cast<uint8_t>(1u << textIndex);
+        if(truncated){
+            truncatedFields |= bit;
+        } else {
+            truncatedFields &= static_cast<uint8_t>(~bit);
+        }
     }
     if (changed) {
         nowPlaying.version++;
@@ -449,13 +515,14 @@ static bool setupRemoteCommand(NimBLERemoteService* ams){
 
 static bool setupAms(uint16_t connHandle, bool newConnection, bool failOnPurpose){
     remoteCommandChar = nullptr;
+    entityAttributeChar = nullptr; //lesson 1.5 step 5
 
     NimBLEClient* client = amsClient;
     if(newConnection){
         client = NimBLEDevice::getServer() -> getClient(connHandle);
         amsClient = client;
     }
-    if(client == nullptr || client -> getConnHandle() != connHandle){
+    if( client == nullptr || client -> getConnHandle() != connHandle){
         Serial.println("AMS: no client for this connection");
         return false;
     }
@@ -499,6 +566,17 @@ static bool setupAms(uint16_t connHandle, bool newConnection, bool failOnPurpose
         Serial.println("AMS: remote commands ready");
     } else {
         Serial.println("AMS: remote commands off on this connection");
+    }
+
+    //lesson 1.5 step 5: entity attribute, for values the phone cut short 
+    NimBLERemoteCharacteristic* entityAttribute = ams -> getCharacteristic(AMS_ENTITY_ATTRIBUTE_UUID);
+    if(entityAttribute != nullptr){
+        Serial.printf("AMS: Entity Attribute: read=%s, write=%s\n",
+                      entityAttribute->canRead() ? "yes" : "no",
+                      entityAttribute->canWrite() ? "yes" : "no");        
+        entityAttributeChar = entityAttribute;
+    } else{
+        Serial.println("AMS: entity attribute not found ");
     }
 
     uint32_t sinceMs = advertisingSinceMs;  // read the older time first, then millis()
@@ -592,7 +670,144 @@ void testAmsRetry(uint8_t forcedFailures) {
     startAmsSetup(connHandle, false, forcedFailures);
 }
 
+//lesson 1.5 step 5: fetches the full text of 1 value the phone cut short
 
+static void fetchOneTruncatedValue() {
+    if (entityAttributeChar == nullptr || remoteCommandDropNeeded) {
+        return;     // no Entity Attribute on this connection, or the connection just ended
+    }
+
+    // 1) The first field waiting, and a copy of its cut text (to check later that it didn't change).
+    int index = -1;
+    char before[NOW_PLAYING_TEXT_SIZE];
+    portENTER_CRITICAL(&nowPlayingLock);
+    for (uint8_t i = 0; i < TEXT_FIELD_COUNT; i++) {
+        if (truncatedFields & (1u << i)) {
+            index = i;
+            strcpy(before, textFieldBuffer(nowPlaying, i));
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&nowPlayingLock);
+    if (index < 0) {
+        return;     // nothing cut short
+    }
+
+
+    // Fix: wait until one read can hold everything we keep (see FETCH_MIN_MTU). Then the 127 bytes
+    // copyUtf8() keeps all come from the phone's first answer, before any repeats.
+    uint16_t mtu = (amsClient != nullptr) ? amsClient->getMTU() : 0;   // this link's MTU now (0 = gone)
+    if (mtu < FETCH_MIN_MTU) {
+        if (!fetchWaitNoticePrinted) {
+            fetchWaitNoticePrinted = true;
+            Serial.printf("AMS: the %s arrived cut; fetching waits for an MTU of %u or more (now %u)\n",
+                          TEXT_FIELDS[index].name, (unsigned)FETCH_MIN_MTU, (unsigned)mtu);
+        }
+        return;     // still marked: fetched once the MTU goes up
+    }
+
+
+
+    // 2) Ask the phone. Outside the lock: this waits for its answers.
+    const TextField& field = TEXT_FIELDS[index];
+    const uint8_t request[] = {field.entity, field.attribute};
+    uint32_t startMs = millis();
+    bool wrote = entityAttributeChar->writeValue(request, sizeof(request), true);
+    NimBLEAttValue full;                    // empty unless the read works
+    if (wrote) {
+        full = entityAttributeChar->readValue();
+    }
+    uint32_t tookMs = millis() - startMs;
+    bool fetched = (full.size() > 0);       // readValue() gives no error code: empty = it failed
+
+    // 3) Cut it to fit, like every value (127 bytes, whole UTF-8 characters). Still outside the lock.
+    char text[NOW_PLAYING_TEXT_SIZE] = "";
+    if (fetched) {
+        copyUtf8(text, sizeof(text), reinterpret_cast<const char*>(full.data()), full.size());
+    }
+
+    // 4) Store it only if the field still holds exactly what it held when we asked.
+    uint32_t nowMs = millis();
+    uint8_t bit = static_cast<uint8_t>(1u << index);
+    bool unchanged = false;
+    bool stored = false;
+    portENTER_CRITICAL(&nowPlayingLock);
+    char* buffer = textFieldBuffer(nowPlaying, index);
+    unchanged = (truncatedFields & bit) != 0 && strcmp(buffer, before) == 0;
+    if (unchanged) {
+        truncatedFields &= static_cast<uint8_t>(~bit);      // done with it, fetched or not
+        if (fetched && replaceText(buffer, text)) {
+            nowPlaying.version++;
+            nowPlaying.lastChangeMs = nowMs;
+            stored = true;
+        }
+    }
+    portEXIT_CRITICAL(&nowPlayingLock);
+
+    // 5) Say what happened (outside the lock).
+    if (!unchanged) {
+        Serial.printf("AMS: the %s changed (or the phone left) while fetching it, %lu ms; fetched text dropped\n",
+                      field.name, (unsigned long)tookMs);
+    } else if (!fetched) {
+        Serial.printf("AMS: couldn't fetch the full %s (%s, %lu ms); keeping the cut one\n",
+                      field.name, wrote ? "read failed or empty" : "write failed", (unsigned long)tookMs);
+    } else if (stored) {
+        Serial.printf("AMS: full %s fetched in %lu ms (had %u bytes, now %u; the read returned %u): %s\n",
+                field.name, (unsigned long)tookMs, (unsigned)strlen(before),
+                (unsigned)strlen(text), (unsigned)full.size(), text);
+    } else {
+        Serial.printf("AMS: the fetched %s is the same as the one we had (%lu ms)\n",
+                      field.name, (unsigned long)tookMs);
+    }
+}
+
+
+
+// Test (lesson 1.5 step 5, the M command): switches the board's preferred MTU between 23 and its
+// normal value. It counts from the NEXT connection (the MTU is agreed right after connecting).
+// At MTU 23 every value longer than 17 bytes arrives cut. loop()'s task only.
+void toggleSmallMtuTest() {
+    static uint16_t normalMtu = 0;          // the preferred MTU before the first M
+    if (normalMtu == 0) {
+        normalMtu = NimBLEDevice::getMTU();
+    }
+    uint16_t newMtu = (NimBLEDevice::getMTU() == 23) ? normalMtu : 23;
+    if (!NimBLEDevice::setMTU(newMtu)) {
+        Serial.printf("MTU test: couldn't set the preferred MTU to %u\n", (unsigned)newMtu);
+        return;
+    }
+    Serial.printf("MTU test: preferred MTU is now %u (normal %u), from the next connection.\n",
+                  (unsigned)newMtu, (unsigned)normalMtu);
+    Serial.println("MTU test: reconnect with iPhone Settings > Bluetooth off, then on.");
+}
+
+// Test (lesson 1.5 step 5, the T command): cuts the stored title to 17 bytes, as MTU 23 would,
+// and marks it cut, so loop() fetches the full title on this connection. loop()'s task only.
+void testTruncateTitle() {
+    int titleIndex = findTextField(ENTITY_TRACK, TRACK_TITLE);
+    uint8_t bit = static_cast<uint8_t>(1u << titleIndex);
+    char cut[18];                           // 17 bytes, as at MTU 23, + '\0'
+    bool hadTitle = false;
+    uint32_t nowMs = millis();
+
+    portENTER_CRITICAL(&nowPlayingLock);
+    if (nowPlaying.title[0] != '\0') {
+        hadTitle = true;
+        copyUtf8(cut, sizeof(cut), nowPlaying.title, strlen(nowPlaying.title));
+        if (replaceText(nowPlaying.title, cut)) {
+            nowPlaying.version++;
+            nowPlaying.lastChangeMs = nowMs;
+        }
+        truncatedFields |= bit;
+    }
+    portEXIT_CRITICAL(&nowPlayingLock);
+
+    if (hadTitle) {
+        Serial.printf("AMS test: title cut to \"%s\" and marked cut; loop() fetches the full one\n", cut);
+    } else {
+        Serial.println("AMS test: no title to cut (play something first)");
+    }
+}
 
 
 
@@ -696,6 +911,9 @@ void printPhoneLinkStatus() {
     }
     bool commandsReady = (remoteCommandChar != nullptr && !remoteCommandDropNeeded);
     Serial.printf("Remote Command: %s\n", commandsReady ? "ready" : "not ready");
+    bool entityAttributeReady = (entityAttributeChar != nullptr && !remoteCommandDropNeeded);
+    Serial.printf("Entity Attribute: %s; preferred MTU for new connections: %u\n",
+                  entityAttributeReady ? "ready" : "not ready", (unsigned)NimBLEDevice::getMTU());
 }
 
 //prints phone's command list after it changed, runs on loop()'s task 
@@ -744,6 +962,8 @@ void updatePhoneLink() {
     if(remoteCommandDropNeeded){
         remoteCommandDropNeeded = false;
         remoteCommandChar = nullptr;
+        entityAttributeChar = nullptr; // lesson 1.5 step 5
+        fetchWaitNoticePrinted = false;
     }
 
     //show command list when phone sent a new one
@@ -773,6 +993,7 @@ void updatePhoneLink() {
     }
 
     updateAmsRetry();
+    fetchOneTruncatedValue();
 }
 
 
